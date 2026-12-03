@@ -44,11 +44,17 @@ zinit light "GeneralD/zaw-src-github"    # GitHub source for ZAW
 zinit light "GeneralD/zaw-src-package-managers" # Package manager source for ZAW
 
 # Git-flow completion setup
-# Provides tab completion for git-flow commands if git-flow is installed
+# Provides tab completion for git-flow commands if git-flow is installed.
+# Some git-flow builds (e.g. Debian's) have no `completion zsh` command, so
+# only source it when it succeeds and only register a defined function.
 if command -v git-flow &> /dev/null; then
-    source <(git-flow completion zsh)
-    autoload -Uz compinit && compinit
-    compdef _git-flow git-flow
+    if git-flow completion zsh >/dev/null 2>&1; then
+        source <(git-flow completion zsh)
+        autoload -Uz compinit && compinit
+    fi
+    if (( $+functions[_git-flow] )); then
+        compdef _git-flow git-flow
+    fi
 fi
 
 # ZAW key bindings for quick access to different sources:

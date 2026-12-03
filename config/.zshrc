@@ -395,7 +395,10 @@ compdef g=git
 alias gittaglist="git for-each-ref --sort=-taggerdate --format='%(taggerdate:short) %(tag) %(taggername) %(subject)' refs/tags"  # List tags with details
 # Conditionally define git-flow alias if installed
 if command -v git-flow >/dev/null 2>&1; then
-  alias gf='git flow'; compdef gf=git-flow  # Git flow extension
+  alias gf='git flow'
+  if (( $+functions[_git-flow] )); then
+    compdef gf=git-flow  # Git flow extension
+  fi
 fi
 
 # Docker-based tool aliases
