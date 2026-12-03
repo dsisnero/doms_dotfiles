@@ -115,6 +115,12 @@ end
 # ─── NODE INITIALIZER ───────────────────────────────────────────────
 #
 module NodeInitializer
+  # Per-host repos locations. Only the hostnames listed here are affected;
+  # every other machine keeps the default detection in init_node.
+  HOST_REPOS_DIRS = {
+    "pop-os" => "/mnt/repos"
+  }.freeze
+
   def detect_role
     # Environment variable takes precedence
     if ENV["ROLE"] && !ENV["ROLE"].empty?
@@ -207,10 +213,14 @@ module NodeInitializer
     xdg_home = home
     user_bin = join_path(home, ".local", "bin")
 
-    # Use REPOS_DIR environment variable if set, otherwise check for removable drive
+    # Use REPOS_DIR environment variable if set, then a per-host override,
+    # otherwise check for removable drive
     repos_dir = ENV["REPOS_DIR"]
+    host_repos = HOST_REPOS_DIRS[node[:hostname].to_s.downcase]
     if repos_dir && !repos_dir.empty?
       repos = repos_dir
+    elsif host_repos
+      repos = host_repos
     else
       # Check if removable drive exists
       removable_drive = join_path("/Volumes", "extreme_ssd")
