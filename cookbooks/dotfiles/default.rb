@@ -210,10 +210,16 @@ rust_lldb_file = "#{lldb_config_home}/lldb_rust.py"
 
 rust_lldb_source = File.join(node[:doms_dotfiles], "config", "lldb", "lldb_rust.py")
 
-# Install lldb_rust.py script
-link rust_lldb_file do
-  to rust_lldb_source
-  not_if { File.file? rust_lldb_file }
+# Install lldb_rust.py script. ln -sfn also repairs a link left over from a
+# moved checkout (the link resource would fail with "File exists").
+execute "link lldb_rust.py" do
+  command "ln -sfn '#{rust_lldb_source}' '#{rust_lldb_file}'"
+  user user
+  only_if { File.file?(rust_lldb_source) }
+  not_if do
+    File.symlink?(rust_lldb_file) &&
+      File.readlink(rust_lldb_file) == rust_lldb_source
+  end
 end
 
 node.reverse_merge!(
