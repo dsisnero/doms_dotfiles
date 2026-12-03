@@ -10,7 +10,7 @@ package "cmake"
 execute "install neovim gem" do
   user node[:user]
   command "mise exec -- gem install --user-install neovim"
-  not_if "mise exec -- gem list | grep -q 'neovim'"
+  not_if as_user(node[:user], "mise exec -- gem list | grep -q neovim")
 end
 
 # Install Python neovim packages via mise
@@ -18,7 +18,7 @@ end
   execute "install #{pkg} via pip" do
     user node[:user]
     command "mise exec -- pip install --upgrade --user #{pkg}"
-    not_if "mise exec -- pip list --user | grep -q '^#{pkg} '"
+    not_if as_user(node[:user], "mise exec -- pip list --user | grep -q ^#{pkg}")
   end
 end
 

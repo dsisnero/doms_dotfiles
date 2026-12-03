@@ -20,7 +20,7 @@ pip_pkgs = %w[
   pip_pkgs.each do |pkg|
     execute "mise exec -- #{pip} install #{pkg}" do
       user node[:user]
-      only_if "mise exec --  which #{pip}>/dev/null"
+      only_if as_user(node[:user], "mise exec -- which #{pip} >/dev/null")
     end
   end
 end
