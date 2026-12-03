@@ -35,7 +35,7 @@ elsif !rasppi?
   execute "install github-cli" do
     user node[:user]
     command "mise use -g gh@#{node[:github_cli][:version]}"
-    not_if as_user(node[:user], "mise exec -- which gh")
+    not_if "mise exec -- which gh"
   end
 end
 

@@ -296,14 +296,6 @@ module UserContextHelpers
       "su - #{user} -c \"cd ${PWD} && SSH_AUTH_SOCK=#{node[:home]}/.ssh/agent.sock #{cmd}\""
     end
   end
-
-  # Run a guard command as the target user in their home directory.
-  # MItamae evaluates not_if/only_if as root, so any guard touching mise
-  # must drop privileges or it writes root-owned files into the user's
-  # mise state and breaks the user's next mise invocation.
-  def as_user(user, cmd)
-    %(sudo -u #{user} -H sh -c 'cd "$HOME" && #{cmd}')
-  end
 end
 
 #
