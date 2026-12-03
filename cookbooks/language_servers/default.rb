@@ -15,8 +15,11 @@ end
 mise "dockerfile-language-server-nodejs" do
   backend "npm"
 end
+# ansible-language-server is below aube's default download threshold, so it
+# must be explicitly approved or mise refuses to install it.
 mise "ansible-language-server" do
   backend "npm"
+  tool_options allow_low_downloads: true
 end
 
 # npm packages via mise with npm backend

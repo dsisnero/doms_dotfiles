@@ -47,15 +47,16 @@ mydir node[:user_bin]
 update_config(zshrc_config, 'eval "$(mise activate zsh)"', owner: user_, group: node[:group])
 update_config("#{home_}/.bashrc", 'eval "$(mise activate bash)"', owner: user_, group: node[:group])
 
-define :mise, version: nil, backend: nil, exe: nil, rename: nil do
+define :mise, version: nil, backend: nil, exe: nil, rename: nil, tool_options: nil do
   tool_name = params[:name]
   version = params[:version] || "latest"
   backend = params[:backend]
-  cmd = if backend
-    "mise use -g #{backend}:#{tool_name}@#{version}"
-  else
-    "mise use -g #{tool_name}@#{version}"
-  end
+  tool = backend ? "#{backend}:#{tool_name}" : tool_name
+  options = (params[:tool_options] || {}).map { |key, value| "#{key}=#{value}" }.join(",")
+  # Tool options go between the tool name and the version, e.g.
+  # npm:some-tool[allow_low_downloads=true]@latest
+  spec = options.empty? ? "#{tool}@#{version}" : "#{tool}[#{options}]@#{version}"
+  cmd = "mise use -g '#{spec}'"
   exe = params[:exe] || tool_name
 
   # MItamae switches to the user through `sudo -H`, which resets PATH to
