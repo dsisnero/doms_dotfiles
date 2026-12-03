@@ -23,19 +23,15 @@ execute "download crystal_formatters.py" do
   not_if "test -f '#{doms_dotfiles}/config/lldb/crystal_formatters.py'"
 end
 
-# Create link to config home. Use ln -sfn so a link left over from a moved
-# checkout is replaced; the link resource fails with "File exists" instead.
+# Create link to config home. `force` lets the link resource replace a link
+# left over from a moved checkout (without it, it fails with "File exists").
 crystal_lldb_link = File.join(config_home, "lldb", "crystal_formatters.py")
 crystal_lldb_source = File.join(doms_dotfiles, "config", "lldb", "crystal_formatters.py")
 
-execute "link crystal_formatters.py" do
-  command "ln -sfn '#{crystal_lldb_source}' '#{crystal_lldb_link}'"
+link crystal_lldb_link do
+  to crystal_lldb_source
   user node[:user]
-  only_if { File.file?(crystal_lldb_source) }
-  not_if do
-    File.symlink?(crystal_lldb_link) &&
-      File.readlink(crystal_lldb_link) == crystal_lldb_source
-  end
+  force true
 end
 
 # crystalline
