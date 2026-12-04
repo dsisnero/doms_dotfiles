@@ -53,7 +53,7 @@ execute "clone crystal_forge to skills dir" do
   not_if { File.directory?("#{node[:home]}/.agents/skills/crystal_forge") }
 end
 
-directory "~/.local/share/fonts" do
+directory File.join(node[:home], ".local", "share", "fonts") do
   owner node[:user]
   group node[:group]
 end
