@@ -5,14 +5,17 @@ define :dotfile, source: nil, user: nil do
   user = params[:user].nil? ? node[:user] : params[:user]
 
   execute "remove existing file/directory before symlink #{dst}" do
-    command "rm -rf #{dst}"
+    command "rm -rf '#{dst}'"
     user user
     only_if { File.exist?(dst) && !File.symlink?(dst) }
   end
 
-  link dst do
-    to src
+  # Replace the link when it points somewhere else (e.g. an old checkout
+  # location after the repo moved to another volume). `ln -sfn` rewrites the
+  # link itself instead of linking inside an existing directory symlink.
+  execute "symlink #{dst}" do
+    command "ln -sfn '#{src}' '#{dst}'"
     user user
-    not_if { File.symlink? dst }
+    not_if { File.symlink?(dst) && File.readlink(dst) == src }
   end
 end
