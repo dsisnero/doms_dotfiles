@@ -72,17 +72,11 @@ define :link_lldb, source: nil do
       not_if { file_exists?(link_path) }
     end
   else
-    execute "link #{binary}" do
-      command "ln -sf '#{source}' '#{link_path}'"
+    link link_path do
+      to source
       user user
-      not_if do
-        ::File.exist?(link_path) &&
-          begin
-            ::File.readlink(link_path) == source
-          rescue
-            false
-          end
-      end
+      force true
+      only_if { file_exists?(source) }
     end
   end
 end

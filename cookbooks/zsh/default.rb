@@ -31,8 +31,9 @@ when "osx", "darwin"
 when "arch"
   package "zsh"
 
-  execute "ln -s /usr/bin/zsh /usr/local/bin/zsh" do
-    not_if "test -e /usr/local/bin/zsh"
+  link "/usr/local/bin/zsh" do
+    to "/usr/bin/zsh"
+    force true
   end
 when "opensuse"
 end

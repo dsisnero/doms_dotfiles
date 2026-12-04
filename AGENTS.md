@@ -288,6 +288,20 @@ end
 - Remove a real file/directory at the destination with a separate guarded
   `execute "rm -rf ..."` (`only_if { File.exist?(dst) && !File.symlink?(dst) }`)
   before declaring the `link`.
+- **Never clobber a real directory that the user owns** (`~/.emacs.d`, a query
+  dir helix ships itself). Guard with
+  `only_if { !File.exist?(dst) || File.symlink?(dst) }`: absent or already a
+  link → act, real directory/file → leave it alone.
+- **`link` does not expand `~`** (it is not run through a shell). Use
+  `File.join(node[:home], ".appimages")`, not `"~/.appimages"` — a bare `~`
+  would create a literal `~` directory in the working directory.
+- `sudo` cannot live in a `link` command. For root-owned destinations use
+  `user "root"` (the target comparison still runs in-process, so no password is
+  asked when the link is already correct). On Windows set no `user` at all.
+- A symlink created *inside a generated build script* (e.g. llama.cpp's
+  `build.sh`, which the user runs by hand after compiling) is the script's
+  job, not a resource: mitamae cannot know the built file list until a later
+  run. Keep `ln` there and say why in a comment.
 
 ### Making Recipes Independent with Guards
 

@@ -160,14 +160,14 @@ when "darwin"
     command "rm -f #{DMG_PATH}"
   end
 
-  # Ensure the CLI symlink points at the CLI, not the GUI binary.
-  # The guard compares the current target so a wrong pre-existing link is
-  # repaired. sudo lives in the command rather than in `user "root"` so the
-  # guard can run unprivileged: otherwise a password is demanded on every
-  # deploy even when the link is already correct.
-  execute "symlink ollama cli" do
-    command "sudo ln -sfn '#{CLI_BINARY}' #{SYMLINK_PATH}"
-    not_if "[ \"$(readlink #{SYMLINK_PATH} 2>/dev/null)\" = '#{CLI_BINARY}' ]"
+  # Ensure the CLI symlink points at the CLI, not the GUI binary. The link
+  # resource compares the current target in-process, so no password is demanded
+  # when the link is already correct; root is only needed to write
+  # /usr/local/bin, since mitamae runs unprivileged on macOS.
+  link SYMLINK_PATH do
+    to CLI_BINARY
+    user "root"
+    force true
   end
 
   # ---- model storage on the external SSD --------------------------------
@@ -200,23 +200,30 @@ when "darwin"
   end
 
   # (2) symlink fallback so the SSD is used even if the env var loses the
-  # startup race. rmdir only succeeds on empty directories, so this can never
-  # delete pulled models in the default location.
-  execute "link ollama models to external ssd" do
-    command <<~EOCMD
-      set -e
-      if [ -d '#{DEFAULT_MODELS}' ] && [ ! -L '#{DEFAULT_MODELS}' ]; then
-        rmdir '#{DEFAULT_MODELS}/blobs' '#{DEFAULT_MODELS}/manifests' 2>/dev/null || true
-        rmdir '#{DEFAULT_MODELS}' 2>/dev/null || true
-      fi
-      if [ -d '#{DEFAULT_MODELS}' ] && [ ! -L '#{DEFAULT_MODELS}' ]; then
-        echo "skipping: #{DEFAULT_MODELS} is a non-empty directory; OLLAMA_MODELS still points at the SSD"
-        exit 0
-      fi
-      ln -sfn '#{MODEL_PATH}' '#{DEFAULT_MODELS}'
-    EOCMD
-    only_if { models_volume_ready }
-    not_if "[ \"$(readlink '#{DEFAULT_MODELS}' 2>/dev/null)\" = '#{MODEL_PATH}' ]"
+  # startup race. rmdir only succeeds on empty directories, so clearing the
+  # default location can never delete pulled models; a directory holding
+  # anything else is left untouched (OLLAMA_MODELS still points at the SSD).
+  default_models_dir = File.directory?(DEFAULT_MODELS) && !File.symlink?(DEFAULT_MODELS)
+  default_models_clearable = default_models_dir &&
+    (Dir.entries(DEFAULT_MODELS) - [".", ".."]).all? { |entry|
+      (entry == "blobs" || entry == "manifests") &&
+        (Dir.entries(File.join(DEFAULT_MODELS, entry)) - [".", ".."]).empty?
+    }
+
+  if models_volume_ready && default_models_dir && !default_models_clearable
+    MItamae.logger.warn "#{DEFAULT_MODELS} holds models already; leaving it in place and " \
+      "skipping the #{MODEL_PATH} link (OLLAMA_MODELS still points at the SSD)"
+  end
+
+  execute "remove empty default ollama models dir" do
+    command "rmdir '#{DEFAULT_MODELS}/blobs' '#{DEFAULT_MODELS}/manifests' '#{DEFAULT_MODELS}' 2>/dev/null || true"
+    only_if { default_models_clearable }
+  end
+
+  link DEFAULT_MODELS do
+    to MODEL_PATH
+    force true
+    only_if { models_volume_ready && (File.symlink?(DEFAULT_MODELS) || !File.exist?(DEFAULT_MODELS)) }
   end
 
   # ---- remove the retired competing agent -------------------------------

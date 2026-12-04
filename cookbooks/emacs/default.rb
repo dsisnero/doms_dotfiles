@@ -22,13 +22,24 @@ end
 get_repo "kenjimyzk/spacemacs-japanese"
 get_repo "syl20bnr/spacemacs"
 
-execute "ln -s #{node[:repos]}/github.com/syl20bnr/spacemacs ~/.emacs.d" do
+emacs_d = File.join(node[:home], ".emacs.d")
+spacemacs_src = File.join(node[:repos], "github.com", "syl20bnr", "spacemacs")
+japanese_link = File.join(node[:config_home], "spacemacs", "layers", "japanese")
+japanese_src = File.join(node[:repos], "github.com", "kenjimyzk", "spacemacs-japanese")
+
+# Only create the link when nothing is there or when it is already a link: a
+# real directory is the user's own config and must never be clobbered.
+link emacs_d do
+  to spacemacs_src
   user node[:user]
-  not_if "test -e ~/.emacs.d"
+  force true
+  only_if { !File.exist?(emacs_d) || File.symlink?(emacs_d) }
 end
 
 # spacemacs-japanese
-execute "ln -s #{node[:repos]}/github.com/kenjimyzk/spacemacs-japanese ~/.config/spacemacs/layers/japanese" do
+link japanese_link do
+  to japanese_src
   user node[:user]
-  not_if "test -L ~/.config/spacemacs/layers/japanese"
+  force true
+  only_if { !File.exist?(japanese_link) || File.symlink?(japanese_link) }
 end

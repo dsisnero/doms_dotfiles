@@ -223,19 +223,13 @@ if File.directory?(queries_src_root)
     next unless File.directory?(query_src)
 
     query_dest = File.join(queries_dest_root, lang)
-    # ln -sfn: replace our own link if it points elsewhere (moved checkout), but
-    # -n keeps ln from linking *inside* an existing directory symlink.
-    execute "helix link #{lang} queries" do
-      command "ln -sfn #{query_src} #{query_dest}"
+    # `force` replaces our own link when the checkout moved; a real directory
+    # means helix ships its own queries, so leave those alone.
+    link query_dest do
+      to query_src
       user node[:user]
-      not_if do
-        if File.symlink?(query_dest)
-          File.readlink(query_dest) == query_src
-        else
-          # a real directory means helix ships its own queries: leave them alone
-          File.exist?(query_dest)
-        end
-      end
+      force true
+      only_if { !File.exist?(query_dest) || File.symlink?(query_dest) }
     end
   end
 end

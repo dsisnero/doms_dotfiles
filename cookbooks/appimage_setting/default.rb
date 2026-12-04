@@ -1,6 +1,6 @@
 # install appimage
 
-appimage_root = "~/.appimages"
+appimage_root = File.join(node[:home], ".appimages")
 appimage_files = "#{appimage_root}/src"
 appimage_opt = "#{appimage_root}/opt"
 
@@ -36,8 +36,9 @@ define :install_appimage, user: nil, url: nil, version: nil do
     only_if "ls #{appimage_ver_path}"
   end
 
-  execute "ln -s #{appimage_ver_path} #{appimage_opt_path}" do
+  link appimage_opt_path do
+    to appimage_ver_path
     user user
-    not_if "ls #{appimage_opt_path}"
+    force true
   end
 end

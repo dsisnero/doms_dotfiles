@@ -36,6 +36,8 @@ when "darwin"
       cmake --build build --config Release -j
 
       mkdir -p #{local_bin}
+      # Kept as ln: this script is run by hand after the build, so mitamae
+      # cannot know the built file list at recipe time (see AGENTS.md).
       for f in build/bin/*; do
         ln -sf "$PWD/$f" #{local_bin}/
       done
