@@ -258,6 +258,37 @@ end
 - **Chain notifications** (`notifies`) for sequential operations
 - **Set user ownership** for user-specific files/directories
 
+### Symlinks
+
+**Always use the `link` resource with `force true`. Never shell out to `ln -s`,
+`ln -sf`, or `ln -sfn` in an `execute` block** — `link` is the only
+cross-platform primitive (it maps to `ln` on Linux/macOS and `mklink` on
+Windows), and hand-rolled `ln` flags silently break on Windows and on BSD
+variants.
+
+```ruby
+# good: cross-platform, replaces a link that points at a moved checkout
+link "#{config_home}/lazygit/config.yml" do
+  to "#{doms_dotfiles}/config/lazygit/config.yml"
+  user node[:user]
+  force true # without this the resource fails with "File exists"
+end
+
+# bad: platform-specific and skipped whenever the path is already a link
+execute "link config" do
+  command "ln -sfn '#{src}' '#{dst}'"
+  not_if { File.symlink?(dst) }
+end
+```
+
+- **Do not guard a link with `not_if { File.symlink? dst }`** — that also
+  matches a link pointing at an old/deleted location (e.g. before the repo
+  moved from `~/repos` to `/Volumes/extreme_ssd/repos`), so it is never
+  repaired. `force true` makes the resource compare the target and rewrite it.
+- Remove a real file/directory at the destination with a separate guarded
+  `execute "rm -rf ..."` (`only_if { File.exist?(dst) && !File.symlink?(dst) }`)
+  before declaring the `link`.
+
 ### Making Recipes Independent with Guards
 
 **Always use guards (`not_if`/`only_if`)** to ensure recipes are independent and

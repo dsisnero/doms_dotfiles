@@ -10,12 +10,12 @@ define :dotfile, source: nil, user: nil do
     only_if { File.exist?(dst) && !File.symlink?(dst) }
   end
 
-  # Replace the link when it points somewhere else (e.g. an old checkout
-  # location after the repo moved to another volume). `ln -sfn` rewrites the
-  # link itself instead of linking inside an existing directory symlink.
-  execute "symlink #{dst}" do
-    command "ln -sfn '#{src}' '#{dst}'"
+  # `force` lets the link resource replace a link left over from a moved
+  # checkout (without it, it fails with "File exists"). The resource handles
+  # this on every platform, unlike a hand-rolled `ln -sfn`.
+  link dst do
+    to src
     user user
-    not_if { File.symlink?(dst) && File.readlink(dst) == src }
+    force true
   end
 end
