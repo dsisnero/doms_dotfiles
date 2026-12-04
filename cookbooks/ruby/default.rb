@@ -32,5 +32,7 @@ src = "#{dotfiles}/cookbooks/ruby/files/rake"
 
 link dst do
   to src
-  not_if { File.directory? dst }
+  force true
+  # a real ~/.rake directory is not ours to replace; a link (even a stale one) is
+  only_if { !File.exist?(dst) || File.symlink?(dst) }
 end

@@ -31,5 +31,7 @@ dst = File.join(config_home, "nvim")
 link dst do
   to src
   user node[:user]
-  not_if { File.directory? dst }
+  force true
+  # a real config directory is not ours to replace; a link (even a stale one) is
+  only_if { !File.exist?(dst) || File.symlink?(dst) }
 end

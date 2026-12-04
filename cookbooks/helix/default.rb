@@ -18,7 +18,9 @@ src = "#{doms_dotfiles}/config/helix/snippets"
 link dest do
   to src
   user node[:user]
-  not_if { File.directory? dest }
+  force true
+  # a real directory is not ours to replace; a link (even a stale one) is
+  only_if { !File.exist?(dest) || File.symlink?(dest) }
 end
 
 # # Special handling for snippets directory
@@ -46,7 +48,8 @@ else
   link dest do
     to src
     user node[:user]
-    not_if { File.directory? dest }
+    force true
+    only_if { !File.exist?(dest) || File.symlink?(dest) }
   end
 
 end

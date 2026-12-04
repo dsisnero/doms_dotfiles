@@ -150,12 +150,12 @@ unless os == "windows" && !wsl?
 
   link "#{git_config_dir}/.gitignore_global" do
     to "#{node[:doms_dotfiles]}/config/git/.gitignore_global"
-    not_if { File.symlink? "#{git_config_dir}/.gitignore_global" }
+    force true
   end
 
   link "#{git_config_dir}/.gitattributes_global" do
     to "#{node[:doms_dotfiles]}/config/git/.gitattributes_global"
-    not_if { File.symlink? "#{git_config_dir}/.gitattributes_global" }
+    force true
   end
 
   # Platform-specific templates
@@ -204,12 +204,15 @@ unless os == "windows" && !wsl?
     # Create symlinks for post-checkout and post-merge hooks
     link "#{git_hooks_dir}/post-checkout" do
       to "#{git_hooks_dir}/cleanup-appledouble"
-      not_if { File.exist?("#{git_hooks_dir}/post-checkout") }
+      force true
+      # never replace a hook someone else installed
+      only_if { !File.exist?("#{git_hooks_dir}/post-checkout") || File.symlink?("#{git_hooks_dir}/post-checkout") }
     end
 
     link "#{git_hooks_dir}/post-merge" do
       to "#{git_hooks_dir}/cleanup-appledouble"
-      not_if { File.exist?("#{git_hooks_dir}/post-merge") }
+      force true
+      only_if { !File.exist?("#{git_hooks_dir}/post-merge") || File.symlink?("#{git_hooks_dir}/post-merge") }
     end
   end
 

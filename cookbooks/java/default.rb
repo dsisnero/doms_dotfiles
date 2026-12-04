@@ -8,7 +8,9 @@ when "darwin"
 
   link dst do
     to src
-    not_if { File.directory? dst }
     user "root"
+    force true
+    # a real JVM bundle is not ours to replace; a link (even a stale one) is
+    only_if { !File.exist?(dst) || File.symlink?(dst) }
   end
 end

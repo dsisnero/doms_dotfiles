@@ -33,7 +33,8 @@ define :install_appimage, user: nil, url: nil, version: nil do
 
   execute "chmod +x #{appimage_ver_path}" do
     user user
-    only_if "ls #{appimage_ver_path}"
+    only_if "test -e '#{appimage_ver_path}'"
+    not_if "test -x '#{appimage_ver_path}'"
   end
 
   link appimage_opt_path do
