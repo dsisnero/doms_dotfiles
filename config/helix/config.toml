@@ -33,6 +33,24 @@ hidden = false
 [keys.normal]
 esc = ["collapse_selection", "keep_primary_selection"]
 
+# Debugging on function keys, since helix ships no bindings for them at all
+# (<space>G remains the discoverable menu for everything else). Helix has no
+# conditional keymaps, so F5 continues an existing session; *start* one with
+# `:debug-start` (first template, no prompt) or `:debug-start script foo.rb` /
+# <space>G l. `dap_*` commands are silent no-ops when no session is running.
+F5 = "dap_continue"
+F6 = "dap_pause"
+# The variables popup: scopes flattened to "name: type = value". Read-only and
+# not expandable upstream (helix has no tree widget yet), dismissed with Esc.
+F7 = "dap_variables"
+F9 = "dap_toggle_breakpoint"
+F10 = "dap_next"
+F11 = "dap_step_in"
+# Shift+function keys depend on the terminal forwarding the modifier (WezTerm
+# does); <space>G o / <space>G t are the portable equivalents.
+S-F11 = "dap_step_out"
+S-F5 = "dap_terminate"
+
 [keys.normal."space"]
 o = "file_picker_in_current_buffer_directory"
 # Build the current Crystal project with debug info and show the result in a
