@@ -167,8 +167,10 @@ if node[:is_wsl]
   end
 end
 
-dotfile "pip"
-dotfile "powerline"
+# Everything below must exist in config/ -- a declaration without a source leaves
+# a dangling symlink in ~/.config that nothing can satisfy. The pip, powerline,
+# solargraph, .spacemacs, Code/User/settings.json, ctags, yamllint, .conkyrc and
+# .textlintrc entries were exactly that: links to files this repo does not have.
 dotfile "broot"
 dotfile "helix/external-snippets.toml"
 dotfile "helix/config.toml"
@@ -181,19 +183,12 @@ dotfile "helix/config.toml"
 #   not_if "check_is_symlink (#{config_home}/helix/snippets )"
 # end
 
-dotfile "solargraph"
-dotfile ".spacemacs"
 dotfile ".spacemacs.d"
-dotfile "Code/User/settings.json"
 dotfile ".ctags"
-dotfile "ctags"
 # dotfile "nvim/lua"
 # dotfile "nvim/nlsp-settings"
 dotfile "lazygit/config.yml"
-dotfile "yamllint"
 dotfile "wezterm"
-dotfile ".conkyrc"
-dotfile ".textlintrc"
 # dotfile '.gemrc' # 追加したいオプションができるまでなし
 
 # mydir "#{home}/.prh-rules/media"
