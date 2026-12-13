@@ -20,6 +20,8 @@ spec/
 test_*.rb
 
 # Third-party tools
+# lattice (Crystal LSP used by helix) indexes the checkout in place
+.lattice-cache/
 mitamae/
 specinfra/
 
