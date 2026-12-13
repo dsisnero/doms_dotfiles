@@ -164,6 +164,44 @@ local function main()
     vim.fn.delete(pinned, "rf")
   end
 
+  -- Crystal: lattice is the language server (Mason's crystalline binary is
+  -- linked against llvm@22, which is not installed) and the crystal debugging
+  -- configurations ride on the codelldb adapter. All of it is registered at
+  -- startup, so this needs no buffer to be opened.
+  local lattice = vim.fn.exepath "lattice"
+  if lattice == "" then
+    fail "lattice is not on PATH; the Crystal language server cannot start"
+  else
+    ok("crystal LSP: lattice at %s", lattice)
+  end
+  local lattice_config = vim.lsp.config.lattice
+  if not lattice_config then
+    fail "vim.lsp.config.lattice is not registered (lua/plugins/crystal.lua)"
+  elseif not vim.tbl_contains(lattice_config.filetypes or {}, "crystal") then
+    fail("lattice is registered without the crystal filetype: %s", vim.inspect(lattice_config.filetypes))
+  else
+    ok "crystal LSP config: filetypes include crystal"
+  end
+
+  local ok_dap, dap = pcall(require, "dap")
+  if not ok_dap then
+    fail("nvim-dap is not loadable: %s", tostring(dap))
+  else
+    local crystal_configs = dap.configurations.crystal or {}
+    if #crystal_configs == 0 then
+      fail "no nvim-dap configuration for crystal (lua/user/crystal_dap.lua)"
+    else
+      local names = {}
+      for _, config in ipairs(crystal_configs) do names[#names + 1] = config.name end
+      ok("%d crystal debug configuration(s): %s", #crystal_configs, table.concat(names, ", "))
+    end
+    if not dap.adapters.codelldb then
+      fail "the codelldb adapter is missing, crystal debugging cannot start"
+    else
+      ok "crystal debugger: codelldb adapter present"
+    end
+  end
+
   return true
 end
 
