@@ -64,8 +64,14 @@ define :mise, version: nil, backend: nil, exe: nil, rename: nil, tool_options: n
   # `cargo:` backend fails with `cargo install ... No such file or
   # directory (os error 2)`. Export the user's PATH explicitly so mise
   # always runs as the user (never root) and can find cargo.
+  #
+  # It is also a non-interactive invocation: mise refuses to load config files
+  # it has not been trusted for, and only an interactive shell trusts them on
+  # first use. On a machine whose config was never trusted that fails with
+  # `Config files in ~/mise.toml are not trusted` and aborts the deploy, so
+  # trust the user's own config paths explicitly.
   user_path = "#{home_}/.cargo/bin:#{home_}/.local/share/mise/shims:#{home_}/.local/bin:/usr/local/bin:/usr/bin:/bin"
-  user_env = %(export PATH="#{user_path}:$PATH")
+  user_env = %(export PATH="#{user_path}:$PATH" MISE_TRUSTED_CONFIG_PATHS="#{home_}")
 
   execute "installing #{tool_name}@#{version}" do
     user user_
