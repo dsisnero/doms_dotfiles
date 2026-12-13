@@ -187,7 +187,11 @@ args = ["<%= @rdbg_dap_file %>"]
 [[language.debugger.templates]]
 name = "script"
 request = "launch"
-completion = [{ name = "script", completion = "filename", default = "." }]
+# No `default`: helix prefills the prompt with it, and a defaulted directory (it
+# used to be ".") means pressing Enter runs nothing and helix only reports
+# "None" from the failed launch. With an empty prompt the path completion is
+# what gets typed, so the program is always a real file.
+completion = [{ name = "script", completion = "filename" }]
 args = { program = "{0}" }
 
 [[language]]
@@ -243,6 +247,15 @@ command = "lldb-dap"
 # Both need a debug build; plain `crystal build` emits no DWARF, so breakpoints
 # land nowhere and variables are unavailable:
 #   crystal build --debug src/app.cr -o bin/app
+#
+# A stale or incomplete bin/app.dwarf is the usual reason a session starts and
+# then immediately reports "Terminated debugging session and disconnected
+# debugger." with the breakpoints never stopping: lldb cannot map the source line
+# to an address and the program simply runs to completion. Check it with
+#   lldb --batch -o "breakpoint set -f app.cr -l <line>" ./bin/app
+# which must print "where = ... at app.cr:<line>"; "no locations (pending)"
+# means the debug info does not cover that line -- rebuild with --debug (Crystal
+# prunes its object cache, and a dSYM built from a pruned cache is unusable).
 [[language.debugger.templates]]
 name = "app (bin/app)"
 request = "launch"
