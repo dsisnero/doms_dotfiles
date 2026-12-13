@@ -89,6 +89,21 @@ else
     }
   end
 
+  # Two helix installs cannot share one runtime. `mise use -g helix@latest` puts
+  # its own hx directory ahead of ~/.cargo/bin in interactive shells, so `hx`
+  # silently runs an old release instead of the checkout built above. That is not
+  # cosmetic: the 25.07.1 release cannot drive lldb-dap at all (every
+  # :debug-start fails with "Failed to start debug client: server closed the
+  # stream"), and its tree-sitter ABI does not match grammars built here against
+  # this checkout. Since the editor is the checkout, drop the mise copy; it is
+  # easy to re-add by accident (`mise use -g helix`) and fails silently.
+  execute "helix: remove mise-managed helix" do
+    command "mise uninstall helix >/dev/null 2>&1; " \
+      "mise use -g --rm helix >/dev/null 2>&1; mise reshim >/dev/null 2>&1; true"
+    user node[:user]
+    only_if { run_command("mise ls helix 2>/dev/null | grep -q .", error: false).success? }
+  end
+
   src = File.expand_path(File.join(dir, "runtime"))
   dest = "#{config_home}/helix/runtime"
   link dest do
