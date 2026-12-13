@@ -13,7 +13,9 @@ set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
 config_dir="${NVIM_CONFIG_DIR:-$HOME/.config/nvim}"
-registry_dir="$HOME/.local/share/nvim/lazy/mason-registry"
+# mason 2.x ships its package definitions as data under the state dir; info.json
+# records the registry revision that decides which package names exist.
+registry_glob="$HOME/.local/share/nvim/mason/registries/*/*/*/info.json"
 state_file="${XDG_STATE_HOME:-$HOME/.local/state}/nvim/health"
 
 state_key() {
@@ -22,7 +24,7 @@ state_key() {
     # uncommitted edits count too: they are what the next session will load
     git -C "$config_dir" status --porcelain 2>/dev/null
     # mason swaps package names between registry revisions
-    git -C "$registry_dir" rev-parse HEAD 2>/dev/null
+    sed -n 's/.*"version":"\([^"]*\)".*/\1/p' $registry_glob 2>/dev/null
   } | sed 's/[[:space:]]*$//'
 }
 

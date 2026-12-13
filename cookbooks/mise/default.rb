@@ -83,6 +83,35 @@ end
 mise "sops"
 mise "age"
 mise "slsa-verifier"
+
+# `~/mise.toml` is a copy of the repo's mise.toml (the `[env] _.file =
+# ".env.enc.json"` stanza that loads the encrypted env for the home context).
+# Keep it as a link to the repo so the home context is reproducible instead of a
+# hand-copied file that drifts -- the untracked copy was also what made
+# `mise use -g` fail with "Config files in ~/mise.toml are not trusted".
+home_mise = File.join(home_, "mise.toml")
+repo_mise = File.join(node[:doms_dotfiles], "mise.toml")
+
+execute "mise: replace the duplicated ~/mise.toml with a link" do
+  command "rm -f #{home_mise}"
+  # only when it is a plain copy of the repo file: a local edit is not ours to throw away
+  only_if {
+    File.exist?(home_mise) && !File.symlink?(home_mise) &&
+      File.read(home_mise) == File.read(repo_mise)
+  }
+end
+
+if File.exist?(home_mise) && !File.symlink?(home_mise) && File.read(home_mise) != File.read(repo_mise)
+  MItamae.logger.warn "mise: ~/mise.toml differs from mise.toml in the repo; leaving it alone"
+end
+
+link home_mise do
+  to repo_mise
+  user user_
+  force true
+  only_if { !File.exist?(home_mise) || File.symlink?(home_mise) }
+end
+
 MItamae.logger.info("zshrc_config: #{zshrc_config}")
 update_config(zshrc_config, %(export MISE_SOPS_AGE_KEY_FILE="$HOME/.config/mise/age.txt"), owner: user_, group: node[:group])
 update_config("#{home_}/.bashrc", %(export MISE_SOPS_AGE_KEY_FILE="$HOME/.config/mise/age.txt"), owner: user_, group: node[:group])
