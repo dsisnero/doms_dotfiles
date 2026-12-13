@@ -97,9 +97,17 @@ else
   # stream"), and its tree-sitter ABI does not match grammars built here against
   # this checkout. Since the editor is the checkout, drop the mise copy; it is
   # easy to re-add by accident (`mise use -g helix`) and fails silently.
+  #
+  # The shim is removed alongside the install: `mise uninstall` leaves
+  # ~/.local/share/mise/shims/hx behind. mise regenerates shims later in a deploy
+  # (and at shell activation), so this only matters right after the uninstall and
+  # is deliberately not guarded on the shim's presence -- a leftover shim
+  # dispatches to the next hx on PATH, i.e. the build above, which is correct.
+  mise_hx_shim = File.join(home, ".local", "share", "mise", "shims", "hx")
   execute "helix: remove mise-managed helix" do
     command "mise uninstall helix >/dev/null 2>&1; " \
-      "mise use -g --rm helix >/dev/null 2>&1; mise reshim >/dev/null 2>&1; true"
+      "mise use -g --rm helix >/dev/null 2>&1; mise reshim >/dev/null 2>&1; " \
+      "rm -f #{mise_hx_shim}; true"
     user node[:user]
     only_if { run_command("mise ls helix 2>/dev/null | grep -q .", error: false).success? }
   end
@@ -147,12 +155,12 @@ end
 # cookbooks/dotfiles/templates/helix/languages.toml.erb.
 #
 # Read that "merged" carefully: ruby and crystal are *built in*, so their pins
-# live in the checkout, not in our template. They therefore go stale the moment
-# the checkout is fast-forwarded to master, while the parsers already built in
-# runtime/grammars stay at the old rev. `hx --grammar fetch` does fix that (it
-# re-clones any grammar whose pinned rev moved), but only if it is actually run,
-# so the fetch/build guards below also compare against the commit the checkout
-# is on - see grammar_state_file.
+# live in the editor, not in our template. They therefore go stale the moment the
+# editor moves -- a fast-forward on desktop, a mise release bump on a Pi -- while
+# the parsers already built in runtime/grammars stay at the old rev. `hx
+# --grammar fetch` does fix that (it re-clones any grammar whose pinned rev
+# moved), but only if it is actually run, so the fetch/build guards below also
+# compare against the editor that built them (grammar_state_id_cmd).
 helix_languages = File.join(config_home, "helix", "languages.toml")
 grammar_root = File.join(config_home, "helix", "runtime", "grammars")
 dylib_ext = windows? ? "dll" : "so"
@@ -193,6 +201,23 @@ hx_candidates = [
 ]
 hx_cmd = hx_candidates.find { |candidate| File.exist?(candidate) } || ""
 
+# What grammar_state_file is keyed to, as a shell command whose stdout is the id.
+# Two shapes, because the editor comes from two places:
+#
+#  * desktop: helix is built from the checkout above, so its built-in grammar
+#    pins (ruby, crystal, the queries) track the checkout's commit.
+#  * a Pi: `mise "helix"` installs a release, there is no checkout to compare,
+#    and `git -C <missing>` yields an empty id -- which made grammars_recorded
+#    permanently false and re-ran the whole fetch/build sweep on every deploy.
+#    The release version is the equivalent key there: a mise upgrade moves the
+#    built-in pins exactly like a fast-forward does.
+grammar_state_id_cmd =
+  if File.directory?(File.join(helix_checkout, ".git"))
+    "git -C #{helix_checkout} rev-parse HEAD"
+  else
+    "#{hx_cmd} --version"
+  end
+
 if hx_cmd.empty?
   MItamae.logger.warn "helix: hx not found in #{hx_candidates.inspect}, skipping grammar install"
 else
@@ -232,16 +257,16 @@ else
     end
   end
 
-  # Everything the parsers depend on, in one comparable blob: the commit the
-  # checkout is on (helix's built-in pins -- ruby, crystal and the queries -- live
-  # there) plus the rendered languages.toml (our own [[grammar]] pins and any
-  # language we add). Recording it after a successful build is what makes
-  # fetch/build run exactly when a pin moved, and stay out of the way otherwise.
+  # Everything the parsers depend on, in one comparable blob: the editor (see
+  # grammar_state_id_cmd -- checkout commit, or release version on a Pi) plus the
+  # rendered languages.toml (our own [[grammar]] pins and any language we add).
+  # Recording it after a successful build is what makes fetch/build run exactly
+  # when a pin moved, and stay out of the way otherwise.
   grammars_recorded = lambda do
     return false unless File.exist?(grammar_state_file) && File.exist?(helix_languages)
 
-    sha = run_command("git -C #{helix_checkout} rev-parse HEAD", error: false).stdout.strip
-    !sha.empty? && File.read(grammar_state_file) == "#{sha}\n#{File.read(helix_languages)}"
+    id = run_command(grammar_state_id_cmd, error: false).stdout.strip
+    !id.empty? && File.read(grammar_state_file) == "#{id}\n#{File.read(helix_languages)}"
   end
 
   # fetch is all-or-nothing (it re-clones every grammar in the merged config), so
@@ -262,7 +287,7 @@ else
   # retried on the next run rather than being remembered as done.
   execute "helix build grammars" do
     command "mkdir -p #{File.dirname(grammar_state_file)} && " \
-      "( #{hx_cmd} --grammar build && { git -C #{helix_checkout} rev-parse HEAD; " \
+      "( #{hx_cmd} --grammar build && { #{grammar_state_id_cmd}; " \
       "cat #{helix_languages}; } > #{grammar_state_file} ) || " \
       "echo 'helix: some grammars failed to build, continuing'"
     user node[:user]
