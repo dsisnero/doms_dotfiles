@@ -35,6 +35,13 @@ esc = ["collapse_selection", "keep_primary_selection"]
 
 [keys.normal."space"]
 o = "file_picker_in_current_buffer_directory"
+# Build the current Crystal project with debug info and show the result in a
+# popup (`:sh` = :run-shell-command). This is the manual counterpart of what
+# crystal-dap does automatically before every debug session; use it when a build
+# fails and you want the compiler output without starting a session. The
+# script lives in the dotfiles repo, linked to ~/.local/bin by the dotfiles
+# cookbook: config/helix/bin/crystal-build.
+B = ":sh crystal-build"
 
 [editor.statusline]
 left = ["mode", "spinner", "version-control", "file-name", "file-type", "total-line-numbers", "file-encoding"]

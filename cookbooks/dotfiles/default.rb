@@ -229,6 +229,20 @@ crystal_lldb_file = File.join(node[:doms_dotfiles], "config", "lldb", "crystal_f
 # link on PATH and stays out of rubocop's corpus (no .rb extension on purpose).
 rdbg_dap_file = File.join(node[:doms_dotfiles], "config", "helix", "bin", "rdbg-dap")
 
+# DAP relay that rebuilds Crystal with --debug before handing over to lldb-dap
+# (see templates/helix/languages.toml.erb). Spawned as `ruby <path>` as well.
+crystal_dap_file = File.join(node[:doms_dotfiles], "config", "helix", "bin", "crystal-dap")
+
+# `space B` in helix runs `:sh crystal-build` (config/helix/config.toml), so the
+# builder has to be on PATH. It is a script without a .rb extension on purpose:
+# it is not part of the ruby corpus and is invoked through its shebang.
+crystal_build_link = File.join(home, ".local", "bin", "crystal-build")
+link crystal_build_link do
+  to File.join(node[:doms_dotfiles], "config", "helix", "bin", "crystal-build")
+  user user
+  force true
+end
+
 helix_language_file = File.join(config_home, "helix", "languages.toml")
 
 # Remove dangling symlink for helix languages.toml if it exists
@@ -252,6 +266,7 @@ template helix_language_file do
     rust_import_file: rust_lldb_file,
     crystal_import_file: crystal_lldb_file,
     rdbg_dap_file: rdbg_dap_file,
+    crystal_dap_file: crystal_dap_file,
     helix_log_file: helix_log_file
   )
 end

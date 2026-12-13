@@ -1,0 +1,255 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# crystal-dap: a stdio DAP adapter for Crystal that always debugs a real
+# --debug build.
+#
+# helix spawns this instead of lldb-dap directly ([language.debugger] in
+# languages.toml.erb). It is a transparent relay to lldb-dap with one hook: on
+# the launch request it runs config/helix/bin/crystal-build (shards/crystal with
+# --debug, verified with lldb) and only then forwards launch. Everything else --
+# initialize, setBreakpoints, configurationDone, variables, the terminated
+# handshake -- is lldb-dap's own traffic, byte for byte.
+#
+# Why the hook exists: a stale or non-debug binary produces a session that
+# starts and immediately reports "Terminated debugging session and disconnected
+# debugger." because the program simply ran to completion; nothing in the UI
+# says the debug info was unusable. Building here makes `:debug-start`,
+# <space>G l and :debug-restart all correct by construction.
+#
+# A failed build aborts the launch (the compile errors go to the log below, and
+# `space B` in helix shows them in a popup) instead of silently debugging the
+# previous binary.
+#
+# Env:
+#   CRYSTAL_DAP_BIN        adapter binary (default: lldb-dap, else Xcode's)
+#   CRYSTAL_DAP_BUILD=0    skip the pre-launch build
+#   CRYSTAL_DAP_VERBOSE=1  log every forwarded message
+#   CRYSTAL_DAP_LOG        log path (default ~/.local/state/helix/crystal-dap.log)
+
+require "json"
+require "fileutils"
+require "open3"
+require "rbconfig"
+
+BUILD = File.join(__dir__, "crystal-build")
+LOG = ENV["CRYSTAL_DAP_LOG"] ||
+      File.join(ENV["XDG_STATE_HOME"] || File.join(ENV["HOME"].to_s, ".local", "state"),
+        "helix", "crystal-dap.log")
+# Injected messages must not collide with lldb-dap's own sequence numbers.
+INJECT_SEQ = 2**31 - 1
+VERBOSE = ENV["CRYSTAL_DAP_VERBOSE"] == "1"
+
+def log(message)
+  FileUtils.mkdir_p(File.dirname(LOG))
+  File.open(LOG, "a") { |file| file.puts("#{Time.now.strftime("%Y-%m-%dT%H:%M:%S")} #{message}") }
+rescue StandardError
+  nil
+end
+
+def adapter_path
+  return ENV["CRYSTAL_DAP_BIN"] unless ENV["CRYSTAL_DAP_BIN"].to_s.empty?
+
+  path, status = Open3.capture2("command -v lldb-dap 2>/dev/null")
+  return path.strip if status.success? && !path.strip.empty?
+
+  xcode = "/Applications/Xcode.app/Contents/Developer/usr/bin/lldb-dap"
+  File.executable?(xcode) ? xcode : "lldb-dap"
+end
+
+# Reads Content-Length framed DAP messages and yields their JSON bodies.
+class Frames
+  def initialize(io)
+    @io = io
+    @buffer = +""
+  end
+
+  def next_body
+    loop do
+      if (header_end = @buffer.index("\r\n\r\n"))
+        length = @buffer[0, header_end][/content-length:\s*(\d+)/i, 1].to_i
+        if length.positive? && @buffer.bytesize >= header_end + 4 + length
+          body = @buffer.byteslice(header_end + 4, length)
+          @buffer = @buffer.byteslice(header_end + 4 + length, @buffer.bytesize) || +""
+          return body
+        end
+      end
+
+      chunk = @io.readpartial(65_536)
+      @buffer << chunk
+    end
+  rescue EOFError, Errno::EIO, IOError
+    nil
+  end
+end
+
+# Writes framed bodies; DAP is byte-oriented so the length must be bytes, and
+# writes from the relay and from injected events share one lock.
+class Wire
+  def initialize(io)
+    @io = io
+    @lock = Mutex.new
+  end
+
+  def write(body)
+    @lock.synchronize do
+      @io.write("Content-Length: #{body.bytesize}\r\n\r\n#{body}")
+      @io.flush
+    end
+  rescue Errno::EPIPE, IOError
+    nil
+  end
+end
+
+$stdout.sync = true
+$stdout.binmode
+$stdin.binmode
+
+adapter = adapter_path
+unless File.executable?(adapter) || ENV["PATH"].to_s.split(File::PATH_SEPARATOR).any? { |dir| File.executable?(File.join(dir, adapter)) }
+  warn "crystal-dap: #{adapter} not found (set CRYSTAL_DAP_BIN)"
+  log "adapter not found: #{adapter}"
+  exit 1
+end
+log "start: adapter=#{adapter} pid=#{Process.pid} cwd=#{Dir.pwd}"
+
+adapter_in_r, adapter_in_w = IO.pipe
+adapter_out_r, adapter_out_w = IO.pipe
+adapter_err_r, adapter_err_w = IO.pipe
+pid = Process.spawn(adapter, in: adapter_in_r, out: adapter_out_w, err: adapter_err_w)
+adapter_in_r.close
+adapter_out_w.close
+adapter_err_w.close
+adapter_in_w.sync = true
+
+# helix kills the adapter when a session ends; take lldb-dap with us.
+trap("TERM") { exit }
+trap("INT") { exit }
+
+to_helix = Wire.new($stdout)
+
+at_exit do
+  begin
+    Process.kill("TERM", pid)
+  rescue StandardError
+    nil
+  end
+end
+
+def event(wire, name, body)
+  wire.write(JSON.generate(
+    "seq" => INJECT_SEQ, "type" => "event", "event" => name, "body" => body
+  ))
+end
+
+def reply(wire, request, success, message = nil, body = nil)
+  frame = {
+    "seq" => INJECT_SEQ, "type" => "response",
+    "request_seq" => request["seq"], "command" => request["command"], "success" => success
+  }
+  frame["message"] = message if message
+  frame["body"] = body if body
+  wire.write(JSON.generate(frame))
+end
+
+# Runs crystal-build for the launch request. Returns true when the session may
+# proceed. Emits DAP events itself so the user sees what is happening.
+def prepare_launch(request, wire)
+  return true if ENV["CRYSTAL_DAP_BUILD"] == "0"
+
+  args = request["arguments"] || {}
+  program = args["program"].to_s
+  if program.empty?
+    log "launch without a program; forwarding unchanged"
+    return true
+  end
+
+  cwd = args["cwd"].to_s
+  cwd = Dir.pwd if cwd.empty?
+
+  event(wire, "output", "category" => "console", "output" => "crystal-dap: building #{program} with debug info")
+  output, status = Open3.capture2e(RbConfig.ruby, BUILD, "--program", program, cwd)
+  log "build #{program} in #{cwd} -> exit #{status.exitstatus}\n#{output}"
+
+  case status.exitstatus
+  when 0
+    line = output.lines.map(&:strip).reject(&:empty?).last
+    event(wire, "output", "category" => "console", "output" => "crystal-dap: #{line}") if line
+    true
+  when 3
+    # Not a Crystal project (no shard.yml, no matching .cr): debug as told.
+    log "no crystal sources for #{program}; forwarding unchanged"
+    true
+  else
+    failure = output.lines.map(&:strip).reject(&:empty?).last.to_s
+    log "aborting launch: build failed"
+    # helix turns a failed response into `anyhow!("{:?}", body)` and ignores
+    # `message`, so the readable text has to live in body.error.format.
+    #
+    # No `terminated` event here on purpose: terminating makes helix print
+    # "Terminated debugging session and disconnected debugger.", which overwrites
+    # the explanation. Exiting instead leaves the explanation as the last status;
+    # the client was never marked active (that happens on `initialized`, which is
+    # only forwarded by lldb-dap after a launch), so the next :debug-start simply
+    # starts a fresh session.
+    reply(wire, request, false, "crystal-dap: build failed: #{failure}",
+      "error" => {
+        "id" => 1,
+        "format" => "crystal-dap: build failed: #{failure} (full output: #{LOG})",
+        "showUser" => true
+      })
+    event(wire, "output", "category" => "stderr",
+      "output" => "crystal-dap: build failed, see #{LOG}")
+    exit 0
+  end
+end
+
+# adapter stderr -> log (drained from the start: an unread stderr pipe would
+# block lldb-dap once it fills)
+Thread.new do
+  loop do
+    line = adapter_err_r.gets
+    break if line.nil?
+
+    log "adapter: #{line.chomp}"
+  end
+rescue StandardError
+  nil
+end
+
+to_adapter = Wire.new(adapter_in_w)
+
+# helix -> adapter
+helix_reader = Thread.new do
+  frames = Frames.new($stdin)
+  while (body = frames.next_body)
+    message =
+      begin
+        JSON.parse(body)
+      rescue StandardError
+        nil
+      end
+    if message && message["type"] == "request" && message["command"] == "launch"
+      unless prepare_launch(message, to_helix)
+        next
+      end
+    end
+    log "-> #{message["command"] || message["event"]}" if VERBOSE && message
+    to_adapter.write(body)
+  end
+end
+
+# adapter -> helix
+adapter_frames = Frames.new(adapter_out_r)
+while (body = adapter_frames.next_body)
+  to_helix.write(body)
+end
+log "adapter stdout closed; exiting"
+
+helix_reader.join(1)
+begin
+  Process.waitpid(pid)
+rescue Errno::ECHILD
+  nil
+end
+log "exit"

@@ -232,8 +232,16 @@ formatter = { command = "crystal", args = ["tool", "format", "-"] }
 
 [language.debugger]
 name = "lldb-dap"
+# Not lldb-dap directly: config/helix/bin/crystal-dap relays to it, but first runs
+# crystal-build so the session starts from a real --debug build (shards build
+# --debug, verified with lldb). A stale or non-debug binary otherwise produces a
+# session that starts and immediately reports "Terminated debugging session and
+# disconnected debugger." with breakpoints that never stop, and nothing in the UI
+# says why. If the build fails the launch is refused, with the compiler errors in
+# ~/.local/state/helix/crystal-dap.log (and `space B` shows them in a popup).
 transport = "stdio"
-command = "lldb-dap"
+command = "ruby"
+args = ["<%= @crystal_dap_file %>"]
 
 # Two templates, and the order matters:
 #   * `:debug-start` (typed command, no arguments) does NOT open the template
@@ -244,18 +252,14 @@ command = "lldb-dap"
 #     Hence the first template takes no input and points at the usual
 #     `shards build` / `crystal build -o bin/app` output.
 #   * the second one is for any other binary and prompts for the path.
-# Both need a debug build; plain `crystal build` emits no DWARF, so breakpoints
-# land nowhere and variables are unavailable:
-#   crystal build --debug src/app.cr -o bin/app
 #
-# A stale or incomplete bin/app.dwarf is the usual reason a session starts and
-# then immediately reports "Terminated debugging session and disconnected
-# debugger." with the breakpoints never stopping: lldb cannot map the source line
-# to an address and the program simply runs to completion. Check it with
+# Both need debug info for breakpoints and variables to mean anything; that is
+# what crystal-dap builds (and what `space B` / crystal-build does by hand). The
+# check when something still does not stop:
 #   lldb --batch -o "breakpoint set -f app.cr -l <line>" ./bin/app
-# which must print "where = ... at app.cr:<line>"; "no locations (pending)"
-# means the debug info does not cover that line -- rebuild with --debug (Crystal
-# prunes its object cache, and a dSYM built from a pruned cache is unusable).
+# "no locations (pending)" means the debug info does not cover that line -- run
+# `crystal cache --clean` and rebuild (crystal prunes its object cache, and lldb
+# needs those objects to reconstruct DWARF).
 [[language.debugger.templates]]
 name = "app (bin/app)"
 request = "launch"

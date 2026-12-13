@@ -1,0 +1,216 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Build Crystal sources *with debug information*, i.e. the form the debugger
+# actually needs, then prove the result is debuggable.
+#
+#   crystal-build [--program PATH] [--no-verify] [DIR]
+#   crystal-build --verify-only BINARY SOURCE
+#
+# Why this exists (each point was a real failure in this repo):
+#
+# * `crystal build` without --debug keeps no line information. Breakpoints never
+#   bind and variables are empty; the session starts and immediately reports
+#   "Terminated debugging session and disconnected debugger." because the
+#   program simply ran to completion.
+# * a --debug binary is not enough either: crystal prunes its object cache under
+#   ~/.cache/crystal, and lldb builds DWARF from those object files. Once they
+#   are gone, `lldb` reports "no locations (pending)" for a source file that the
+#   binary was compiled from -- the binary still runs, so nothing looks wrong.
+#   Every build below is therefore verified with lldb.
+#
+# --program PATH (used by crystal-dap, which knows what helix is about to launch)
+# builds only the target that produces PATH and leaves unrelated targets alone.
+# DIR defaults to the current directory; the nearest shard.yml above it wins.
+#
+# Exit codes: 0 built and verified, 1 build/verification failed,
+#             3 no crystal project or source found (nothing to do).
+
+require "open3"
+
+VERIFY = !ARGV.delete("--no-verify")
+verify_only = nil
+if (index = ARGV.index("--verify-only"))
+  verify_only = ARGV[(index + 1), 2]
+  ARGV.slice!(index, 3)
+end
+program = nil
+if (index = ARGV.index("--program"))
+  program = ARGV[index + 1]
+  ARGV.slice!(index, 2)
+end
+dir = File.expand_path(ARGV[0] || Dir.pwd)
+
+def say(message)
+  puts "crystal-build: #{message}"
+end
+
+def find_project(dir)
+  current = dir
+  4.times do
+    return current if File.exist?(File.join(current, "shard.yml"))
+
+    parent = File.dirname(current)
+    return nil if parent == current
+
+    current = parent
+  end
+  nil
+end
+
+# Target names from shard.yml, read without a YAML parser (mruby-safe habits,
+# and shard.yml is a flat document in practice):
+#   targets:
+#     app:
+#       main: src/app.cr
+def shard_targets(shard_yml)
+  targets = []
+  in_targets = false
+  File.readlines(shard_yml).each do |line|
+    if line.match?(/\A\S/)
+      in_targets = line.start_with?("targets:")
+      next
+    end
+    next unless in_targets
+
+    targets << Regexp.last_match(1) if line =~ /\A\s{2}([A-Za-z0-9_.-]+):\s*\z/
+  end
+  targets
+end
+
+def shard_main(shard_yml, target)
+  in_targets = false
+  in_target = false
+  File.readlines(shard_yml).each do |line|
+    if line.match?(/\A\S/)
+      in_targets = line.start_with?("targets:")
+      in_target = false
+      next
+    end
+    next unless in_targets
+
+    in_target = true if line =~ /\A\s{2}#{Regexp.escape(target)}:\s*\z/
+    return Regexp.last_match(1) if in_target && line =~ /\A\s{4}main:\s*(\S+)\s*\z/
+  end
+  nil
+end
+
+def run(command, chdir)
+  say "(cd #{chdir} && #{command})"
+  output, status = Open3.capture2e(command, chdir: chdir)
+  output.each_line { |line| puts "  #{line.chomp}" } unless status.success?
+  status.success?
+end
+
+def candidate_lines(source)
+  lines = []
+  File.readlines(source).each_with_index do |text, index|
+    stripped = text.strip
+    next if stripped.empty? || stripped.start_with?("#")
+
+    lines << (index + 1)
+    break if lines.size >= 8
+  end
+  lines
+end
+
+def verify(binary, source)
+  return 0 unless VERIFY && File.exist?(binary)
+
+  dwarf = "#{binary}.dwarf"
+  unless File.exist?(dwarf)
+    say "FAILED: #{binary} has no #{File.basename(dwarf)} (build without --debug?)"
+    return 1
+  end
+
+  lldb = ENV["LLDB_BIN"]
+  lldb ||= ["/usr/bin/lldb", File.join(ENV["HOME"].to_s, ".local/bin/lldb")].find { |path| File.executable?(path) }
+  return 0 unless lldb
+
+  # lldb needs a *line* to resolve a breakpoint (`-f app.cr` alone is rejected),
+  # and which lines carry code is not knowable up front, so try the first few
+  # statements: any hit means the dwarf maps this file.
+  command = [lldb, "--batch"]
+  candidate_lines(source).each do |line|
+    command += ["-o", "breakpoint set -f #{File.basename(source)} -l #{line}"]
+  end
+  command << binary
+  report, = Open3.capture2e(*command)
+  unless report.include?("where =")
+    say "FAILED: lldb cannot map #{source} to addresses -- the debug info is stale."
+    say "        crystal prunes ~/.cache/crystal and lldb rebuilds dwarf from those"
+    say "        objects; run `crystal cache --clean` and rebuild."
+    return 1
+  end
+
+  say "verified: #{File.basename(source)} resolves to #{report[/where = .*?(\S+:\d+):\d+/m, 1] || "line info"}"
+  0
+end
+
+project = find_project(dir)
+if verify_only
+  binary, source = verify_only
+  abort "crystal-build: --verify-only needs BINARY and SOURCE" if source.nil?
+  exit verify(File.expand_path(binary), File.expand_path(source))
+end
+
+if project.nil?
+  # No shard.yml: a single script is still debuggable.
+  sources = Dir.glob(File.join(dir, "*.cr")) + Dir.glob(File.join(dir, "src", "*.cr"))
+  sources.uniq!
+  if program
+    wanted = File.basename(program, ".cr")
+    sources = sources.select { |path| File.basename(path, ".cr") == wanted }
+  end
+  if sources.empty?
+    say "no crystal project (shard.yml) or .cr source in #{dir}"
+    exit 3
+  end
+  if sources.size > 1 && program.nil?
+    say "several sources in #{dir}: #{sources.map { |path| File.basename(path) }.join(", ")}"
+    say "pass --program PATH or run from the project root"
+    exit 3
+  end
+
+  source = sources.first
+  binary = File.join(dir, "bin", File.basename(source, ".cr"))
+  ok = run("crystal build --debug #{source} -o #{binary}", dir)
+  exit 1 unless ok
+
+  exit verify(binary, source)
+end
+
+shard_yml = File.join(project, "shard.yml")
+targets = shard_targets(shard_yml)
+target = program ? File.basename(program.to_s) : nil
+if target && !targets.include?(target)
+  say "target #{target} is not declared in #{shard_yml} (has: #{targets.join(", ")})"
+  exit 3
+end
+
+to_build = target ? [target] : targets
+if to_build.empty?
+  say "no targets declared in #{shard_yml}"
+  exit 3
+end
+
+failures = 0
+to_build.each do |name|
+  say "building #{name} with debug info"
+  built =
+    if system("command -v shards >/dev/null 2>&1")
+      run("shards build --debug #{name}", project)
+    else
+      main = shard_main(shard_yml, name) || "src/#{name}.cr"
+      run("crystal build --debug #{main} -o bin/#{name}", project)
+    end
+  unless built
+    failures += 1
+    next
+  end
+
+  source = shard_main(shard_yml, name) || "src/#{name}.cr"
+  failures += verify(File.join(project, "bin", name), File.join(project, source))
+end
+
+exit(failures.zero? ? 0 : 1)
