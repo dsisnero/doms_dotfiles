@@ -224,6 +224,11 @@ node.reverse_merge!(
 
 crystal_lldb_file = File.join(node[:doms_dotfiles], "config", "lldb", "crystal_formatters.py")
 
+# DAP shim that lets helix launch ruby programs under rdbg (see the comment in
+# templates/helix/languages.toml.erb). Spawned as `ruby <path>`, so it needs no
+# link on PATH and stays out of rubocop's corpus (no .rb extension on purpose).
+rdbg_dap_file = File.join(node[:doms_dotfiles], "config", "helix", "bin", "rdbg-dap")
+
 helix_language_file = File.join(config_home, "helix", "languages.toml")
 
 # Remove dangling symlink for helix languages.toml if it exists
@@ -246,6 +251,7 @@ template helix_language_file do
   variables(
     rust_import_file: rust_lldb_file,
     crystal_import_file: crystal_lldb_file,
+    rdbg_dap_file: rdbg_dap_file,
     helix_log_file: helix_log_file
   )
 end

@@ -1,4 +1,7 @@
 bundler
+# `debug` ships rdbg, the DAP-capable debugger helix/Zed/VS Code drive; its
+# built-in `rdbg --open --port N -- prog.rb` server is what
+# config/helix/bin/rdbg-dap wraps for helix.
 debug
 solargraph
 ruby-lsp
@@ -7,10 +10,7 @@ rubocop
 rubocop-ast
 ruby_parser
 seeing_is_believing
-ruby-debug-ide
-debase
 colorls
 neovim
 ruby_crystal_codemod
-colorls
 herb

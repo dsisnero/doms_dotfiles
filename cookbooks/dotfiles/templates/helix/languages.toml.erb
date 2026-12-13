@@ -47,11 +47,14 @@ validation = true
 "https://json.schemastore.org/github-workflow.json" = ".github/workflows/*.{yml,yaml}"
 "https://raw.githubusercontent.com/ansible-community/schemas/main/f/ansible-tasks.json" = "roles/{tasks,handlers}/*.{yml,yaml}"
 
+# helix forwards `config` to the server as LSP initializationOptions. ruby-lsp
+# only reads `enabledFeatures` (array or hash) from there: the flat feature
+# booleans plus `experimentalFeaturesEnabled` this block used to carry are not
+# ruby-lsp options (checked against ruby-lsp 0.26.11) and were silently ignored.
+# Feature routing is decided further down by except-features / only-features on
+# the ruby [[language]] entry, so nothing needs to be set here.
 [language-server.ruby-lsp]
 command = "ruby-lsp"
-config = { codeActions = true, codeLens = true, completion = true, definition = false, diagnostics = false, documentHighlights = true, documentLink = true, documentSymbols = true, foldingRanges = true, formatting = false, hover = true, inlayHint = true, onTypeFormatting = true, selectionRanges = true, semanticHighlighting = true, signatureHelp = true, typeHierarchy = true, workspaceSymbol = true }
-formatter = "rubocop"
-experimentalFeaturesEnabled = true
 
 # [language-server.ruby-lsp.config.indexing]
 # excludedPatterns = [ "path/to/excluded/file.rb" ]
@@ -160,23 +163,27 @@ auto-format = true
 
 [language.debugger]
 name = "rdbg"
-transport = "tcp"
-command = "rdbg.bat"
-# args = [ "--open", "--stop-at-load",  "-c", "--", "{0}", "{1}"]
-args = ["--open"]
-port-arg = "--port {}"
+# rdbg takes the program to debug on *its own* command line and ignores the
+# `program` field of the DAP launch request; helix's tcp transport can only
+# spawn a fixed command line (`command` + `args` + `port-arg`). That is why the
+# previous `command = "rdbg.bat"`/`--port {}` setup never worked -- on any OS:
+# `rdbg --open --port N` with no program exits immediately, so helix never even
+# connects. rdbg-dap is a small stdio->tcp shim (config/helix/bin/rdbg-dap)
+# that answers initialize itself, starts
+#   rdbg --open --port <free port> -- <program> <args>
+# from the launch request's program/cwd/args, and relays DAP both ways.
+# The debuggee's stdout/stderr land in ~/.local/state/helix/rdbg-dap.log.
+# Attaching is not shimmed: run `rdbg -O --port N -- prog.rb` yourself and use
+# `:debug-remote 127.0.0.1:N` in helix.
+transport = "stdio"
+command = "ruby"
+args = ["<%= @rdbg_dap_file %>"]
 
 [[language.debugger.templates]]
 name = "script"
 request = "launch"
 completion = [{ name = "script", completion = "filename", default = "." }]
 args = { program = "{0}" }
-
-[[language.debugger.templates]]
-name = "attach"
-request = "attach"
-completion = [{ name = "port", completion = "port" }]
-args = { localfs = true, port = "{0}" }
 
 [[language]]
 name = "starlark"
@@ -207,37 +214,25 @@ indent = { tab-width = 2, unit = "  " }
 language-servers = [ "lattice", "ameba-ls", "scls" ]
 formatter = { command = "crystal", args = ["tool", "format", "-"] }
 # formatter = { command = "ameba", args = ["--fix ${INPUT}"] }
-
-[[grammar]]
-name = "crystal"
-source = { git = "https://github.com/crystal-lang-tools/tree-sitter-crystal", rev = "76afc1f53518a2b68b51a5abcde01d268a9cb47c" }
-
+# Deliberately no [[grammar]] entry: helix already ships crystal, and the rev it
+# pins is the one runtime/queries/crystal/*.scm are written against. This file
+# used to pin 76afc1f here, which decoupled the parser from the queries whenever
+# the editor moved on. Grammars now follow whatever helix pins (see the "every
+# other day" master fast-forward in cookbooks/helix), so parser, queries and the
+# query node types always move together.
 
 [language.debugger]
 name = "lldb-dap"
 transport = "stdio"
 command = "lldb-dap"
 
+# crystal build --debug ... -o bin/app  (plain `crystal build` keeps no DWARF,
+# so breakpoints/variables are useless), then :debug-start and pick the binary.
 [[language.debugger.templates]]
 name = "binary"
 request = "launch"
 completion = [{ name = "binary", completion = "filename" }]
-args = { program = "{0}", initCommands = ["command script import <%= @crystal_import_file %>"] }
-
-# -----------------------------------------------------------------
-# TEMPLATE 3: DEBUG CURRENT FILE (USING COMPLETION)
-# Designed to debug the source file you are currently viewing.
-# -----------------------------------------------------------------
-# args # {0} is the user-selected file path, typically defaulting to the current file or directory entry point.
-[[language.debugger.templates]]
-name = "Debug Current File (Source/Binary)"
-request = "launch"
-completion = [
-  # Use completion to automatically suggest the current directory ('.').
-  # The user is prompted to select the specific source file (or target compiled binary path).
-  { name = "File to Debug", completion = "filename", default = "." },
-]
-args = { mode = "debug", program = "{0}", args = [], initCommands = [
+args = { program = "{0}", initCommands = [
   "command script import <%= @crystal_import_file %>",
 ] }
 
@@ -256,7 +251,6 @@ completion = [{ name = "binary", completion = "filename" }]
 args = { program = "{0}", initCommands = [
   "command script import <%= @rust_import_file %>",
 ] }
-eslint = { command = "vscode-eslint-language-server", args = ["--stdio"] }
 
 [[language]]
 name = "typescript"

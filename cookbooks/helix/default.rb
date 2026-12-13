@@ -38,9 +38,55 @@ else
   get_repo("helix-editor/helix")
 
   dir = File.join(ghq_root, "github.com/helix-editor/helix")
-  cargo "helix-locked" do
-    path "#{dir}/helix-term"
+  helix_state = File.join(node[:state_home], "helix")
+  master_fetch_stamp = File.join(helix_state, "master-fetch")
+  built_sha_file = File.join(helix_state, "built-sha")
+  # Follow upstream but not on every run: master is where the newest grammar
+  # revs, their query files and language-server defaults come from, and those
+  # three only make sense as a set (see the grammars section below).
+  refresh_interval = 2 * 24 * 60 * 60
+
+  execute "helix fetch origin master" do
+    # The stamp is only touched when the fetch succeeded, so an offline run is
+    # retried next time instead of being remembered for two days.
+    command "mkdir -p #{helix_state} && { git fetch --quiet origin master && " \
+      "touch #{master_fetch_stamp}; } || echo 'helix: git fetch failed, keeping the current checkout'"
     cwd dir
+    user node[:user]
+    only_if {
+      File.directory?(File.join(dir, ".git")) &&
+        (!File.exist?(master_fetch_stamp) ||
+          (Time.now.to_i - File.stat(master_fetch_stamp).mtime.to_i) >= refresh_interval)
+    }
+  end
+
+  # Fast-forward only: when upstream is already an ancestor of HEAD (equal, or
+  # this checkout has its own commits) there is nothing to do. A diverged branch
+  # is not merged here -- that would quietly mix trees -- and only warns.
+  execute "helix fast-forward master" do
+    command "git merge --ff-only --quiet origin/master || echo 'helix: origin/master is not " \
+      "a fast-forward (local commits?); building the checkout as it is'"
+    cwd dir
+    user node[:user]
+    not_if {
+      run_command("git -C #{dir} merge-base --is-ancestor origin/master HEAD", error: false).success?
+    }
+  end
+
+  # Build only when the checkout moved. The sha is recorded after a successful
+  # install, so a master that does not compile is retried on the next run
+  # instead of being remembered as built.
+  cargo_bin = File.join((node[:rust] || {})[:cargo_home].to_s, "bin", "cargo")
+  cargo_bin = File.join(home, ".cargo", "bin", "cargo") unless File.exist?(cargo_bin)
+  cargo_bin = "cargo" unless File.exist?(cargo_bin)
+  execute "helix build from checkout" do
+    command "( cd #{dir} && #{cargo_bin} install --locked --path helix-term ) && " \
+      "git -C #{dir} rev-parse HEAD > #{built_sha_file}"
+    user node[:user]
+    not_if {
+      head = run_command("git -C #{dir} rev-parse HEAD", error: false).stdout.strip
+      !head.empty? && File.exist?(built_sha_file) && File.read(built_sha_file).strip == head
+    }
   end
 
   src = File.expand_path(File.join(dir, "runtime"))
@@ -84,9 +130,19 @@ end
 # the helix checkout. Queries are installed separately below (see "queries"), and
 # any language helix does not ship must be declared by hand in
 # cookbooks/dotfiles/templates/helix/languages.toml.erb.
+#
+# Read that "merged" carefully: ruby and crystal are *built in*, so their pins
+# live in the checkout, not in our template. They therefore go stale the moment
+# the checkout is fast-forwarded to master, while the parsers already built in
+# runtime/grammars stay at the old rev. `hx --grammar fetch` does fix that (it
+# re-clones any grammar whose pinned rev moved), but only if it is actually run,
+# so the fetch/build guards below also compare against the commit the checkout
+# is on - see grammar_state_file.
 helix_languages = File.join(config_home, "helix", "languages.toml")
 grammar_root = File.join(config_home, "helix", "runtime", "grammars")
 dylib_ext = windows? ? "dll" : "so"
+helix_checkout = File.join(ghq_root, "github.com/helix-editor/helix")
+grammar_state_file = File.join(node[:state_home], "helix", "grammars-state")
 
 # [[grammar]] entries as rendered into languages.toml, as [name, rev, subpath].
 # The template writes them as inline tables, e.g.
@@ -149,41 +205,53 @@ else
     end
   end
 
-  # Built when the parser library exists and is not older than the parser source
-  # (this mirrors helix's own needs_recompile check, and is why a re-cloned
-  # grammar recompiles).
-  grammars_built = lambda do
+  # A declared parser library is present. Its *freshness* is left to helix: `hx
+  # --grammar build` recompiles exactly what its own needs_recompile says. mtime
+  # comparisons against parser.c are deliberately avoided -- branch-pinned
+  # grammars (asciidoc pins rev = "master") are re-cloned by every fetch, so
+  # identical sources come back with new timestamps and any lib-older-than-source
+  # test would be permanently false.
+  parsers_present = lambda do
     declared_grammars.all? do |grammar|
-      name = grammar[0]
-      source_dir = grammar_source_dir.call(grammar)
-      source_dir = File.join(source_dir, grammar[2]) if grammar[2]
-      lib = File.join(grammar_root, "#{name}.#{dylib_ext}")
-      parser = File.join(source_dir, "src", "parser.c")
-      if File.exist?(lib) && File.exist?(parser)
-        File.stat(lib).mtime >= File.stat(parser).mtime
-      else
-        false
-      end
+      File.exist?(File.join(grammar_root, "#{grammar[0]}.#{dylib_ext}"))
     end
+  end
+
+  # Everything the parsers depend on, in one comparable blob: the commit the
+  # checkout is on (helix's built-in pins -- ruby, crystal and the queries -- live
+  # there) plus the rendered languages.toml (our own [[grammar]] pins and any
+  # language we add). Recording it after a successful build is what makes
+  # fetch/build run exactly when a pin moved, and stay out of the way otherwise.
+  grammars_recorded = lambda do
+    return false unless File.exist?(grammar_state_file) && File.exist?(helix_languages)
+
+    sha = run_command("git -C #{helix_checkout} rev-parse HEAD", error: false).stdout.strip
+    !sha.empty? && File.read(grammar_state_file) == "#{sha}\n#{File.read(helix_languages)}"
   end
 
   # fetch is all-or-nothing (it re-clones every grammar in the merged config), so
   # it runs when any declared grammar is missing or not at its pinned rev: first
-  # install, a newly declared language, or a bumped rev in the template. It also
-  # fails wholesale when *any* upstream grammar repo has moved or vanished, which
-  # is common enough that it must not abort the run: our own grammars are
-  # verified below instead.
+  # install, a newly declared language, a bumped rev in the template, or a
+  # checkout that moved (built-in pins such as ruby/crystal). It also fails
+  # wholesale when *any* upstream grammar repo has moved or vanished, which is
+  # common enough that it must not abort the run: our own grammars are verified
+  # below instead.
   execute "helix fetch grammars" do
     command "#{hx_cmd} --grammar fetch || echo 'helix: some grammars failed to fetch, continuing'"
     user node[:user]
-    not_if { grammars_current.call }
+    not_if { grammars_current.call && grammars_recorded.call }
   end
 
   # build sweeps every grammar but is incremental, so it is cheap once current.
+  # The state is only recorded when the build succeeded, so a failed grammar is
+  # retried on the next run rather than being remembered as done.
   execute "helix build grammars" do
-    command "#{hx_cmd} --grammar build || echo 'helix: some grammars failed to build, continuing'"
+    command "mkdir -p #{File.dirname(grammar_state_file)} && " \
+      "( #{hx_cmd} --grammar build && { git -C #{helix_checkout} rev-parse HEAD; " \
+      "cat #{helix_languages}; } > #{grammar_state_file} ) || " \
+      "echo 'helix: some grammars failed to build, continuing'"
     user node[:user]
-    not_if { grammars_built.call }
+    not_if { parsers_present.call && grammars_recorded.call }
   end
 
   # ... but a declared grammar is not optional: without its parser the language
@@ -194,6 +262,21 @@ else
     lib = File.join(grammar_root, "#{name}.#{dylib_ext}")
 
     execute "helix verify #{name} grammar" do
+      command "echo 'helix: #{name} parser is missing (#{lib}); " \
+        "run `hx --grammar fetch` and `hx --grammar build` and check the output' >&2; exit 1"
+      user node[:user]
+      not_if { File.exist?(lib) }
+    end
+  end
+
+  # Ruby and crystal come from helix's built-in languages.toml, so they are not in
+  # declared_grammars - but they are the two languages this repo is for, and the
+  # same silent-degradation rule applies when a fast-forward changes their pins
+  # and the rebuild did not deliver.
+  %w[ruby crystal].each do |name|
+    lib = File.join(grammar_root, "#{name}.#{dylib_ext}")
+
+    execute "helix verify #{name} parser" do
       command "echo 'helix: #{name} parser is missing (#{lib}); " \
         "run `hx --grammar fetch` and `hx --grammar build` and check the output' >&2; exit 1"
       user node[:user]

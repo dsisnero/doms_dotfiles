@@ -1,0 +1,395 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# rdbg-dap -- a tiny DAP shim so Helix can launch Ruby programs under rdbg.
+#
+# Why this exists
+# ---------------
+# The `debug` gem's `rdbg --open --port N -- prog.rb` takes the program to debug
+# on its *own command line* and ignores the "program" field of the DAP `launch`
+# request. Helix's `tcp` debugger transport spawns the adapter with a fixed
+# command line (`command` + `args` + `port-arg`) and only tells the adapter what
+# to run later, in the launch request -- so Helix cannot drive rdbg directly:
+# `rdbg --open --port N` with no program exits immediately (verified with
+# debug 1.11.1/rdbg).
+#
+# This shim is spawned by Helix over stdio (transport = "stdio"). It answers
+# `initialize` itself, and on `launch` starts
+#
+#   rdbg --open --port <free port> -- <program> <args...>
+#
+# in the launch request's cwd, connects to it, and relays DAP in both
+# directions. Everything after the handshake is plain pass-through, so
+# breakpoints, stepping, variables, evaluate, restart, etc. all keep working.
+#
+# The target program's stdout/stderr go to
+#   ${XDG_STATE_HOME:-~/.local/state}/helix/rdbg-dap.log
+# because they must not be mixed into the DAP stream on stdout.
+#
+# Env overrides:
+#   RDBG_BIN            rdbg executable to run (default: rdbg from PATH)
+#   RDBG_DAP_LOG        log path instead of the default above
+#
+# Deliberately *not* `bundle exec rdbg`: under bundler the debug gem's DAP
+# server cannot load `irb/completion` (irb is a bundled gem in ruby >= 4) unless
+# the bundle lists irb, so rdbg exits with "cannot load such file --
+# irb/completion" before the first breakpoint. Plain rdbg is unaffected.
+#
+# Notes:
+#   * Helix's `attach` template is not supported: attach to an already running
+#     rdbg with `:debug-remote 127.0.0.1:<port>` instead, which needs no shim.
+#   * No .rb extension on purpose: this file is a tool, not part of the Ruby
+#     project, and stays out of the repo's rubocop corpus.
+
+require "fileutils"
+require "json"
+require "socket"
+require "timeout"
+
+# rdbg's initialize response body (debug 1.11.x). Helix parses this before it
+# will send `launch`, so the shim has to answer `initialize` itself -- the real
+# adapter does not exist until we know which program to run.
+CAPABILITIES = {
+  "supportsConfigurationDoneRequest" => true,
+  "supportsFunctionBreakpoints" => true,
+  "supportsConditionalBreakpoints" => true,
+  "supportTerminateDebuggee" => true,
+  "supportsTerminateRequest" => true,
+  "exceptionBreakpointFilters" => [
+    {"filter" => "any", "label" => "rescue any exception", "supportsCondition" => true},
+    {"filter" => "RuntimeError", "label" => "rescue RuntimeError", "supportsCondition" => true}
+  ],
+  "supportsExceptionFilterOptions" => true,
+  "supportsStepBack" => true,
+  "supportsEvaluateForHovers" => true,
+  "supportsCompletionsRequest" => true
+}.freeze
+
+# Sequence number for the initialize request we inject into rdbg. Responses to
+# it are dropped so Helix never sees a reply to a request it did not send.
+INJECT_SEQ = 2**31 - 1
+
+CONNECT_TIMEOUT = 8.0
+CONNECT_INTERVAL = 0.1
+
+# One end of a DAP conversation: Content-Length framed JSON.
+class Channel
+  def initialize(io)
+    @io = io
+    @write_lock = Mutex.new
+  end
+
+  # Returns the next message, or nil on EOF / garbage.
+  def read
+    length = nil
+    loop do
+      line = @io.gets
+      return nil if line.nil?
+      line = line.chomp
+      if line.empty?
+        return nil if length.nil?
+        break
+      end
+      length = line.split(":", 2).last.to_i if line.downcase.start_with?("content-length")
+    end
+    return nil if length.nil? || length <= 0
+
+    body = @io.read(length)
+    return nil if body.nil? || body.bytesize < length
+
+    JSON.parse(body)
+  rescue JSON::ParserError, IOError, SystemCallError
+    nil
+  end
+
+  def write(message)
+    body = JSON.generate(message)
+    @write_lock.synchronize do
+      @io.write("Content-Length: #{body.bytesize}\r\n\r\n#{body}")
+      @io.flush
+    end
+  rescue IOError, SystemCallError
+    nil
+  end
+end
+
+class Session
+  def initialize
+    @helix_in = Channel.new($stdin)
+    @helix_out = Channel.new($stdout)
+    @rdbg = nil
+    @socket = nil
+    @child = nil
+    @relay = nil
+    @log = nil
+    @seq = 0
+    # Messages Helix sent before the adapter existed (e.g. a fast
+    # setBreakpoints); replayed once rdbg is up.
+    @pending = []
+    @saw_terminated = false
+  end
+
+  def run
+    while (message = @helix_in.read)
+      keep_going = dispatch(message)
+      break unless keep_going
+    end
+  ensure
+    shutdown
+  end
+
+  private
+
+  def dispatch(message)
+    case message["command"]
+    when "initialize"
+      reply(message, CAPABILITIES)
+      true
+    when "launch"
+      launch(message)
+    when "attach"
+      reply(message, nil, success: false,
+        text: "rdbg-dap: attach is not supported; run rdbg yourself and use :debug-remote")
+      true
+    when "disconnect", "terminate"
+      forward(message)
+      # rdbg needs a moment to unwind the debuggee; shutdown kills anything left.
+      sleep 0.2
+      shutdown
+      false
+    else
+      forward(message)
+      true
+    end
+  end
+
+  def launch(message)
+    arguments = message["arguments"] || {}
+    cwd = arguments["cwd"] || Dir.pwd
+    program = arguments["program"]
+    unless program
+      reply(message, nil, success: false, text: "rdbg-dap: launch needs a program")
+      return true
+    end
+
+    program = File.expand_path(program.to_s, cwd)
+    unless File.file?(program)
+      reply(message, nil, success: false, text: "rdbg-dap: no such program #{program}")
+      return true
+    end
+
+    @cwd = cwd
+    @program = program
+    @program_args = Array(arguments["args"]).map(&:to_s)
+
+    spawn_adapter
+    reply(message, {})
+    # The adapter exists now: initialize it so it emits `initialized`, which is
+    # what makes Helix send breakpoints + configurationDone.
+    rdbg_request("initialize", {
+      "clientID" => "hx",
+      "clientName" => "helix",
+      "adapterID" => "rdbg",
+      "linesStartAt1" => true,
+      "columnsStartAt1" => true,
+      "pathFormat" => "path",
+      "supportsRunInTerminalRequest" => false,
+      "supportsVariableType" => true
+    }, INJECT_SEQ)
+    forward(message)
+    @pending.each { |queued| forward(queued) }
+    @pending.clear
+    true
+  rescue StandardError => e
+    reply(message, nil, success: false, text: "rdbg-dap: #{e.class}: #{e.message}")
+    true
+  end
+
+  def spawn_adapter
+    port = free_port
+    candidates.each do |prefix|
+      start_child(prefix, port)
+      begin
+        @socket = connect(port)
+        @rdbg = Channel.new(@socket)
+        start_relay
+        return
+      rescue StandardError => e
+        log("rdbg-dap: #{prefix.join(" ")} did not come up: #{e.message}")
+        stop_child
+      end
+    end
+    raise "could not start rdbg (tried #{candidates.map { |c| c.join(" ") }.join(", ")}); " \
+      "see #{log_file}"
+  end
+
+  def candidates
+    return [[ENV["RDBG_BIN"]]] if ENV["RDBG_BIN"] && !ENV["RDBG_BIN"].strip.empty?
+
+    # One candidate on purpose, see the header: `bundle exec` hides irb from the
+    # debug gem's DAP server on ruby >= 4 and kills the session silently.
+    [["rdbg"]]
+  end
+
+  def start_child(prefix, port)
+    command = prefix + ["--open", "--port", port.to_s, "--", @program] + @program_args
+    log("\n=== #{Time.now.strftime("%Y-%m-%d %H:%M:%S")} #{@cwd} :: #{command.join(" ")}")
+    # If the log could not be opened, fall back to discarding: the debuggee's
+    # stdout must never reach the DAP stream on our stdout.
+    output = @log || File::NULL
+    @child = Process.spawn(*command,
+      chdir: @cwd,
+      in: File::NULL,
+      out: output,
+      err: output,
+      pgroup: true)
+  end
+
+  def connect(port)
+    deadline = Time.now + CONNECT_TIMEOUT
+    loop do
+      begin
+        return TCPSocket.new("127.0.0.1", port)
+      rescue SystemCallError
+        raise "rdbg exited" if child_exited?
+        raise "timed out connecting to rdbg on port #{port}" if Time.now > deadline
+
+        sleep CONNECT_INTERVAL
+      end
+    end
+  end
+
+  def child_exited?
+    return false if @child.nil?
+
+    !Process.wait(@child, Process::WNOHANG).nil?
+  rescue SystemCallError
+    true
+  end
+
+  def free_port
+    server = TCPServer.new("127.0.0.1", 0)
+    port = server.addr[1]
+    server.close
+    port
+  end
+
+  def start_relay
+    @relay = Thread.new do
+      while (message = @rdbg.read)
+        next if message["request_seq"] == INJECT_SEQ
+
+        @saw_terminated = true if message["event"] == "terminated"
+        @helix_out.write(message)
+      end
+      # rdbg closes the socket when the debuggee is gone. If it did not say so
+      # itself, tell Helix, otherwise the session is left hanging.
+      @helix_out.write(event("terminated", {})) unless @saw_terminated
+    rescue IOError, SystemCallError
+      nil
+    end
+  end
+
+  def forward(message)
+    if @rdbg
+      @rdbg.write(message)
+    else
+      @pending << message
+    end
+  end
+
+  def rdbg_request(command, arguments, seq)
+    @rdbg.write({"seq" => seq, "type" => "request", "command" => command,
+                 "arguments" => arguments})
+  end
+
+  def reply(request, body, success: true, text: nil)
+    response = {
+      "seq" => next_seq,
+      "type" => "response",
+      "request_seq" => request["seq"],
+      "success" => success,
+      "command" => request["command"]
+    }
+    response["body"] = body if body
+    response["message"] = text if text
+    @helix_out.write(response)
+  end
+
+  def event(name, body)
+    {"seq" => next_seq, "type" => "event", "event" => name, "body" => body}
+  end
+
+  def next_seq
+    @seq += 1
+  end
+
+  def log_file
+    return ENV["RDBG_DAP_LOG"] if ENV["RDBG_DAP_LOG"] && !ENV["RDBG_DAP_LOG"].empty?
+
+    state = ENV["XDG_STATE_HOME"]
+    state = File.join(Dir.home, ".local", "state") if state.nil? || state.empty?
+    File.join(state, "helix", "rdbg-dap.log")
+  end
+
+  def log(text)
+    FileUtils.mkdir_p(File.dirname(log_file))
+    @log ||= File.open(log_file, "a")
+    @log.puts(text)
+    @log.flush
+  rescue SystemCallError
+    nil
+  end
+
+  def shutdown
+    @relay&.kill
+    begin
+      @socket&.close
+    rescue IOError, SystemCallError
+      nil
+    end
+    stop_child
+    @log&.close
+    nil
+  end
+
+  def stop_child
+    return if @child.nil?
+
+    child = @child
+    @child = nil
+    begin
+      Process.kill("TERM", -Process.getpgid(child))
+    rescue SystemCallError
+      begin
+        Process.kill("TERM", child)
+      rescue SystemCallError
+        nil
+      end
+    end
+    begin
+      Timeout.timeout(2) { Process.wait(child) }
+    rescue Timeout::Error, SystemCallError
+      begin
+        Process.kill("KILL", child)
+      rescue SystemCallError
+        nil
+      end
+      begin
+        Process.wait(child)
+      rescue SystemCallError
+        nil
+      end
+    end
+  end
+end
+
+%w[INT TERM HUP PIPE].each do |signal|
+  begin
+    Signal.trap(signal) { exit(0) }
+  rescue ArgumentError
+    nil
+  end
+end
+
+Session.new.run
