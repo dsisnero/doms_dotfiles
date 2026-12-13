@@ -174,7 +174,9 @@ class Session
 
     program = File.expand_path(program.to_s, cwd)
     unless File.file?(program)
-      reply(message, nil, success: false, text: "rdbg-dap: no such program #{program}")
+      reply(message, nil, success: false,
+        text: "rdbg-dap: no such program #{program} -- start the session with " \
+          "`:debug-start script <file.rb>` or <space>G l and pick the script")
       return true
     end
 

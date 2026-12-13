@@ -175,6 +175,11 @@ name = "rdbg"
 # The debuggee's stdout/stderr land in ~/.local/state/helix/rdbg-dap.log.
 # Attaching is not shimmed: run `rdbg -O --port N -- prog.rb` yourself and use
 # `:debug-remote 127.0.0.1:N` in helix.
+#
+# Start it with <space>G l (template picker, then the file prompt) or
+# `:debug-start script <file.rb>`. A bare `:debug-start` substitutes nothing, so
+# the template above would send the literal "{0}" as the program; the shim
+# reports that instead of failing obscurely.
 transport = "stdio"
 command = "ruby"
 args = ["<%= @rdbg_dap_file %>"]
@@ -226,12 +231,29 @@ name = "lldb-dap"
 transport = "stdio"
 command = "lldb-dap"
 
-# crystal build --debug ... -o bin/app  (plain `crystal build` keeps no DWARF,
-# so breakpoints/variables are useless), then :debug-start and pick the binary.
+# Two templates, and the order matters:
+#   * `:debug-start` (typed command, no arguments) does NOT open the template
+#     picker -- that is <space>G l (dap_launch). It runs the *first* template with
+#     zero parameters and substitutes nothing, so a template whose args contain
+#     "{0}" launches the literal string "{0}" as the program and lldb-dap dies
+#     with "Debugger configuration failed ... Expected process to be stopped".
+#     Hence the first template takes no input and points at the usual
+#     `shards build` / `crystal build -o bin/app` output.
+#   * the second one is for any other binary and prompts for the path.
+# Both need a debug build; plain `crystal build` emits no DWARF, so breakpoints
+# land nowhere and variables are unavailable:
+#   crystal build --debug src/app.cr -o bin/app
 [[language.debugger.templates]]
-name = "binary"
+name = "app (bin/app)"
 request = "launch"
-completion = [{ name = "binary", completion = "filename" }]
+args = { program = "bin/app", initCommands = [
+  "command script import <%= @crystal_import_file %>",
+] }
+
+[[language.debugger.templates]]
+name = "binary (pick file)"
+request = "launch"
+completion = [{ name = "binary", completion = "filename", default = "bin/app" }]
 args = { program = "{0}", initCommands = [
   "command script import <%= @crystal_import_file %>",
 ] }
