@@ -253,6 +253,12 @@ args = ["<%= @crystal_dap_file %>"]
 #     `shards build` / `crystal build -o bin/app` output.
 #   * the second one is for any other binary and prompts for the path.
 #
+# The names are single words on purpose: `:debug-start <template> <params...>`
+# splits on spaces, so a template called "binary (pick file)" can only be
+# reached through the picker. With `binary`, `:debug-start binary build/canvas`
+# works from a project whose binary is not bin/app (see crystal-build's
+# single-file fallback for shards without targets).
+#
 # Both need debug info for breakpoints and variables to mean anything; that is
 # what crystal-dap builds (and what `space B` / crystal-build does by hand). The
 # check when something still does not stop:
@@ -261,14 +267,14 @@ args = ["<%= @crystal_dap_file %>"]
 # `crystal cache --clean` and rebuild (crystal prunes its object cache, and lldb
 # needs those objects to reconstruct DWARF).
 [[language.debugger.templates]]
-name = "app (bin/app)"
+name = "app"
 request = "launch"
 args = { program = "bin/app", initCommands = [
   "command script import <%= @crystal_import_file %>",
 ] }
 
 [[language.debugger.templates]]
-name = "binary (pick file)"
+name = "binary"
 request = "launch"
 completion = [{ name = "binary", completion = "filename", default = "bin/app" }]
 args = { program = "{0}", initCommands = [

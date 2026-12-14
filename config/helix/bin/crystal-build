@@ -27,6 +27,7 @@
 #             3 no crystal project or source found (nothing to do).
 
 require "open3"
+require "fileutils"
 
 VERIFY = !ARGV.delete("--no-verify")
 verify_only = nil
@@ -184,8 +185,24 @@ shard_yml = File.join(project, "shard.yml")
 targets = shard_targets(shard_yml)
 target = program ? File.basename(program.to_s) : nil
 if target && !targets.include?(target)
-  say "target #{target} is not declared in #{shard_yml} (has: #{targets.join(", ")})"
-  exit 3
+  # Not every program in a shard is a declared target: the bubbletea examples
+  # are one file per binary (`src/*.cr` built into `build/*`) with no
+  # `targets:` block at all. Build the source with the same name instead of
+  # giving up, into the path the caller asked for.
+  source = [File.join(project, "src", "#{target}.cr"), File.join(project, "#{target}.cr")]
+           .find { |path| File.file?(path) }
+  if source.nil?
+    say "target #{target} is not declared in #{shard_yml} (has: #{targets.join(", ")})"
+    say "and neither src/#{target}.cr nor #{target}.cr exists"
+    exit 3
+  end
+
+  binary = program ? File.expand_path(program, project) : File.join(project, "build", target)
+  FileUtils.mkdir_p(File.dirname(binary))
+  say "building #{source} with debug info (no shard target named #{target})"
+  exit 1 unless run("crystal build --debug #{source} -o #{binary}", project)
+
+  exit verify(binary, source)
 end
 
 to_build = target ? [target] : targets
