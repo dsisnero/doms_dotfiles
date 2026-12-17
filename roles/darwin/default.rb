@@ -21,6 +21,7 @@ package "gemini-cli"
 # cask
 # package "dropbox"
 include_cookbook "container"
+include_cookbook "rex"
 include_cookbook "rpi_imager"
 include_cookbook "llama.cpp"
 
