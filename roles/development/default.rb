@@ -27,6 +27,7 @@ include_cookbook "swi-prolog"
 include_cookbook "z3"
 include_cookbook "codex"
 include_cookbook "opencode"
+include_cookbook "rex"
 
 mise "azure-cli" do
   exe "az"
