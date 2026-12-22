@@ -171,8 +171,14 @@ module RexHelper
     return false unless uid
 
     env = "XDG_RUNTIME_DIR=/run/user/#{uid}"
+    service = run_command(run_as(user, "env #{env} systemctl --user is-enabled rex.service"), error: false)
+    return false unless service.success? && service.stdout.strip == "enabled"
+
+    active = run_command(run_as(user, "env #{env} systemctl --user is-active rex.service"), error: false)
+    return false unless active.success? && active.stdout.strip == "active"
+
     socket = run_command(run_as(user, "env #{env} systemctl --user is-enabled rex.socket"), error: false)
-    return false unless socket.success? && socket.stdout.strip == "enabled"
+    return false if socket.success? && socket.stdout.strip == "enabled"
 
     linger = run_command("loginctl show-user '#{user}' 2>/dev/null", error: false)
     linger.success? && !linger.stdout.match(/^Linger=yes$/).nil?
@@ -469,11 +475,18 @@ when "debian", "ubuntu", "mint", "pop", "fedora", "redhat", "amazon", "arch", "o
         command run_as(user, "env XDG_RUNTIME_DIR=/run/user/#{uid} systemctl --user daemon-reload")
       end
 
-      # Start at boot and stay up while logged out. The package's rex.socket
-      # starts the personal server on demand; lingering keeps the user manager
-      # alive across logouts and reboots.
+      # Run the server at boot and keep it running while logged out. The
+      # package install enables rex.socket (start on first connection); switch
+      # to rex.service directly so there is never an "inactive (dead)" server
+      # waiting for a client. Lingering keeps the user manager alive across
+      # logouts and reboots.
       execute "install rex server service" do
-        command run_as(user, "env XDG_RUNTIME_DIR=/run/user/#{uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/#{uid}/bus '#{cli}' server install")
+        command <<~EOCMD
+          set -e
+          #{run_as(user, "env XDG_RUNTIME_DIR=/run/user/#{uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/#{uid}/bus '#{cli}' server install")}
+          #{run_as(user, "env XDG_RUNTIME_DIR=/run/user/#{uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/#{uid}/bus systemctl --user disable --now rex.socket")}
+          #{run_as(user, "env XDG_RUNTIME_DIR=/run/user/#{uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/#{uid}/bus systemctl --user enable --now rex.service")}
+        EOCMD
         not_if { rex_linux_server_installed?(user) }
       end
 
