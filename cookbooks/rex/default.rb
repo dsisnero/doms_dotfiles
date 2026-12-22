@@ -7,6 +7,7 @@ module RexHelper
   REX_LINUX_LOGIND_CONF = "/etc/systemd/logind.conf.d/90-rex-ac-power.conf"
   REX_LINUX_SYSTEMD_DROPIN = "rex.service.d/10-tailscale.conf"
   REX_MAC_LAUNCH_AGENT_LABEL = "com.dsisnero.rex.autostart"
+  REX_MAC_KEEP_AWAKE_LABEL = "com.dsisnero.rex.keep-awake"
 
   def rex_installed_build
     return nil unless File.exist?(REX_MAC_PLIST)
@@ -198,6 +199,10 @@ module RexHelper
     MItamae.logger.warn "Failed to read macOS power settings: #{e.message}"
     false
   end
+
+  def rex_passwordless_sudo?
+    run_command("sudo -n true 2>/dev/null", error: false).success?
+  end
 end
 
 ::MItamae::RecipeContext.include RexHelper
@@ -285,18 +290,22 @@ when "osx", "darwin"
 
   # The Mac app owns the Rex server and keeps sessions across restarts. Disable
   # idle system sleep while on AC so paired devices can still reach the server.
-  execute "disable macOS idle sleep on AC power" do
-    command "sudo pmset -c sleep 0"
-    not_if { rex_pmset_ac_sleep_disabled? }
+  # The caffeinate LaunchAgent below does this without sudo; also persist the
+  # pmset setting when passwordless sudo is available so the setting survives
+  # reboots before anyone logs in.
+  if rex_passwordless_sudo?
+    execute "disable macOS idle sleep on AC power" do
+      command "sudo -n pmset -c sleep 0"
+      not_if { rex_pmset_ac_sleep_disabled? }
+    end
+  else
+    MItamae.logger.info "Skipping system-wide pmset: passwordless sudo is unavailable; caffeinate will keep the Mac awake on AC"
   end
 
-  # Keep the app (and its embedded server) running at login and restart it if
-  # it exits. `open -W` waits for the app to exit, so launchd's KeepAlive can
-  # relaunch it; `open -a` also reuses an already-running Rex instead of
-  # starting a second instance.
   uid = rex_user_uid(user)
+  launch_agents_dir = "#{home}/Library/LaunchAgents"
   launch_agent = "#{RexHelper::REX_MAC_LAUNCH_AGENT_LABEL}.plist"
-  launch_agent_path = "#{home}/Library/LaunchAgents/#{launch_agent}"
+  launch_agent_path = "#{launch_agents_dir}/#{launch_agent}"
   launch_agent_content = <<~XML
     <?xml version="1.0" encoding="UTF-8"?>
     <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -324,13 +333,69 @@ when "osx", "darwin"
     </plist>
   XML
 
-  if uid && File.exist?(RexHelper::REX_APP_DIR)
-    directory "#{home}/Library/LaunchAgents" do
+  keep_awake_label = RexHelper::REX_MAC_KEEP_AWAKE_LABEL
+  keep_awake_path = "#{launch_agents_dir}/#{keep_awake_label}.plist"
+  keep_awake_content = <<~XML
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+      <key>Label</key>
+      <string>#{keep_awake_label}</string>
+      <key>ProgramArguments</key>
+      <array>
+        <string>/usr/bin/caffeinate</string>
+        <string>-s</string>
+      </array>
+      <key>LimitLoadToSessionType</key>
+      <string>Aqua</string>
+      <key>RunAtLoad</key>
+      <true/>
+      <key>KeepAlive</key>
+      <true/>
+    </dict>
+    </plist>
+  XML
+
+  # `caffeinate -s` holds a PreventSystemSleep assertion that applies only on AC
+  # power and releases automatically on battery, so the Rex server stays
+  # reachable on AC without requiring root or a global pmset change.
+  if uid
+    directory launch_agents_dir do
       owner user
       group node[:group]
       mode "755"
     end
 
+    file keep_awake_path do
+      owner user
+      group node[:group]
+      mode "644"
+      content keep_awake_content
+      notifies :run, "execute[reload rex keep-awake agent]", :immediately
+    end
+
+    execute "load rex keep-awake agent" do
+      command "launchctl bootstrap gui/#{uid} '#{keep_awake_path}' 2>/dev/null || launchctl load -w '#{keep_awake_path}'"
+      user user
+      not_if { rex_mac_login_agent_loaded?(keep_awake_label, uid) }
+    end
+
+    execute "reload rex keep-awake agent" do
+      action :nothing
+      command <<~EOCMD
+        launchctl bootout gui/#{uid}/#{keep_awake_label} >/dev/null 2>&1 || true
+        launchctl bootstrap gui/#{uid} '#{keep_awake_path}' 2>/dev/null || launchctl load -w '#{keep_awake_path}'
+      EOCMD
+      user user
+    end
+  end
+
+  # Keep the app (and its embedded server) running at login and restart it if
+  # it exits. `open -W` waits for the app to exit, so launchd's KeepAlive can
+  # relaunch it; `open -a` also reuses an already-running Rex instead of
+  # starting a second instance.
+  if uid && File.exist?(RexHelper::REX_APP_DIR)
     file launch_agent_path do
       owner user
       group node[:group]
