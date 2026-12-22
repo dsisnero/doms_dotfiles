@@ -410,6 +410,28 @@ when "debian", "ubuntu", "mint", "pop", "fedora", "redhat", "amazon", "arch", "o
     MItamae.logger.info "Skipping GNOME AC idle setting: gsettings power schema is unavailable"
   end
 
+  # COSMIC's idle daemon has its own suspend timer (default 30 min on AC)
+  # that GNOME gsettings and logind IdleAction do not control.
+  cosmic_config_dir = "#{node[:config_home]}/cosmic"
+  if File.exist?("/usr/bin/cosmic-idle") || File.directory?(cosmic_config_dir)
+    cosmic_idle_dir = "#{cosmic_config_dir}/com.system76.CosmicIdle/v1"
+
+    [cosmic_config_dir, File.dirname(cosmic_idle_dir), cosmic_idle_dir].each do |dir|
+      directory dir do
+        owner user
+        group node[:group]
+        mode "755"
+      end
+    end
+
+    file "#{cosmic_idle_dir}/suspend_on_ac_time" do
+      owner user
+      group node[:group]
+      mode "644"
+      content "None"
+    end
+  end
+
   cli = rex_cli_path
   if cli && rex_linux_systemd?
     logind_dir = File.dirname(RexHelper::REX_LINUX_LOGIND_CONF)
