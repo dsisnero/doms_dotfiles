@@ -4,6 +4,9 @@ module RexHelper
   REX_MAC_CLI = "#{REX_APP_DIR}/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
   REX_APPCAST_URL = "https://blob.superlogical.com/public/rex-app/stable/appcast.xml"
   REX_RELEASES_URL = "https://blob.superlogical.com/api/releases/rex/stable"
+  REX_LINUX_LOGIND_CONF = "/etc/systemd/logind.conf.d/90-rex-ac-power.conf"
+  REX_LINUX_SYSTEMD_DROPIN = "rex.service.d/10-tailscale.conf"
+  REX_MAC_LAUNCH_AGENT_LABEL = "com.dsisnero.rex.autostart"
 
   def rex_installed_build
     return nil unless File.exist?(REX_MAC_PLIST)
@@ -128,6 +131,67 @@ module RexHelper
       "'#{cli}' --autostart=false skill setup --agent codex --agent opencode"
     end
   end
+
+  def rex_user_uid(user)
+    result = run_command("id -u #{user}", error: false)
+    result.success? ? result.stdout.strip : nil
+  end
+
+  def rex_linux_systemd?
+    run_command("command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]", error: false).success?
+  end
+
+  def rex_linux_gsettings_command(user, args)
+    uid = rex_user_uid(user)
+    return nil unless uid
+
+    env = "XDG_RUNTIME_DIR=/run/user/#{uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/#{uid}/bus"
+    run_as(user, "env #{env} gsettings #{args}")
+  end
+
+  def rex_gnome_power_schema_available?(user)
+    uid = rex_user_uid(user)
+    return false unless uid
+    return false unless File.exist?("/run/user/#{uid}/bus")
+
+    cmd = rex_linux_gsettings_command(user, "list-schemas 2>/dev/null | grep -qx org.gnome.settings-daemon.plugins.power")
+    !cmd.nil? && run_command(cmd, error: false).success?
+  end
+
+  def rex_gnome_ac_idle_disabled?(user)
+    cmd = rex_linux_gsettings_command(user, "get org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type")
+    return false unless cmd
+
+    result = run_command(cmd, error: false)
+    result.success? && result.stdout.strip == "'nothing'"
+  end
+
+  def rex_linux_server_installed?(user)
+    uid = rex_user_uid(user)
+    return false unless uid
+
+    env = "XDG_RUNTIME_DIR=/run/user/#{uid}"
+    socket = run_command(run_as(user, "env #{env} systemctl --user is-enabled rex.socket"), error: false)
+    return false unless socket.success? && socket.stdout.strip == "enabled"
+
+    linger = run_command("loginctl show-user '#{user}' 2>/dev/null", error: false)
+    linger.success? && !linger.stdout.match(/^Linger=yes$/).nil?
+  end
+
+  def rex_mac_login_agent_loaded?(label, uid)
+    run_command("launchctl print gui/#{uid}/#{label} >/dev/null 2>&1", error: false).success?
+  end
+
+  def rex_pmset_ac_sleep_disabled?
+    result = run_command("pmset -g custom 2>/dev/null", error: false)
+    return false unless result.success?
+
+    ac = result.stdout[/(?:^|\n)AC Power:\s*\n(.*?)(?=\n(?:Battery|UPS) Power:|\z)/m, 1].to_s
+    !ac.match(/^\s*sleep\s+0\s*$/).nil?
+  rescue => e
+    MItamae.logger.warn "Failed to read macOS power settings: #{e.message}"
+    false
+  end
 end
 
 ::MItamae::RecipeContext.include RexHelper
@@ -213,6 +277,80 @@ when "osx", "darwin"
     not_if { rex_skills_current?(RexHelper::REX_MAC_CLI) }
   end
 
+  # The Mac app owns the Rex server and keeps sessions across restarts. Disable
+  # idle system sleep while on AC so paired devices can still reach the server.
+  execute "disable macOS idle sleep on AC power" do
+    command "sudo pmset -c sleep 0"
+    not_if { rex_pmset_ac_sleep_disabled? }
+  end
+
+  # Keep the app (and its embedded server) running at login and restart it if
+  # it exits. `open -W` waits for the app to exit, so launchd's KeepAlive can
+  # relaunch it; `open -a` also reuses an already-running Rex instead of
+  # starting a second instance.
+  uid = rex_user_uid(user)
+  launch_agent = "#{RexHelper::REX_MAC_LAUNCH_AGENT_LABEL}.plist"
+  launch_agent_path = "#{home}/Library/LaunchAgents/#{launch_agent}"
+  launch_agent_content = <<~XML
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+      <key>Label</key>
+      <string>#{RexHelper::REX_MAC_LAUNCH_AGENT_LABEL}</string>
+      <key>ProgramArguments</key>
+      <array>
+        <string>/usr/bin/open</string>
+        <string>-g</string>
+        <string>-W</string>
+        <string>-a</string>
+        <string>#{RexHelper::REX_APP_DIR}</string>
+      </array>
+      <key>LimitLoadToSessionType</key>
+      <string>Aqua</string>
+      <key>RunAtLoad</key>
+      <true/>
+      <key>KeepAlive</key>
+      <true/>
+      <key>ProcessType</key>
+      <string>Interactive</string>
+    </dict>
+    </plist>
+  XML
+
+  if uid && File.exist?(RexHelper::REX_APP_DIR)
+    directory "#{home}/Library/LaunchAgents" do
+      owner user
+      group node[:group]
+      mode "755"
+    end
+
+    file launch_agent_path do
+      owner user
+      group node[:group]
+      mode "644"
+      content launch_agent_content
+      notifies :run, "execute[reload rex login agent]", :immediately
+    end
+
+    execute "load rex login agent" do
+      command "launchctl bootstrap gui/#{uid} '#{launch_agent_path}' 2>/dev/null || launchctl load -w '#{launch_agent_path}'"
+      user user
+      not_if { rex_mac_login_agent_loaded?(RexHelper::REX_MAC_LAUNCH_AGENT_LABEL, uid) }
+    end
+
+    execute "reload rex login agent" do
+      action :nothing
+      command <<~EOCMD
+        launchctl bootout gui/#{uid}/#{RexHelper::REX_MAC_LAUNCH_AGENT_LABEL} >/dev/null 2>&1 || true
+        launchctl bootstrap gui/#{uid} '#{launch_agent_path}' 2>/dev/null || launchctl load -w '#{launch_agent_path}'
+      EOCMD
+      user user
+    end
+  else
+    MItamae.logger.warn "Skipping Rex login agent: #{RexHelper::REX_APP_DIR} is unavailable"
+  end
+
 when "debian", "ubuntu", "mint", "pop", "fedora", "redhat", "amazon", "arch", "opensuse", "alpine"
   user = node[:user]
 
@@ -254,6 +392,102 @@ when "debian", "ubuntu", "mint", "pop", "fedora", "redhat", "amazon", "arch", "o
     user user
     only_if { !rex_cli_path.nil? }
     not_if { rex_skills_current?(rex_cli_path) }
+  end
+
+  # Stay awake on AC power so remote clients can reach this machine.
+  if rex_gnome_power_schema_available?(user)
+    execute "disable GNOME idle suspend on AC power" do
+      command rex_linux_gsettings_command(user, "set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type nothing")
+      not_if { rex_gnome_ac_idle_disabled?(user) }
+    end
+  else
+    MItamae.logger.info "Skipping GNOME AC idle setting: gsettings power schema is unavailable"
+  end
+
+  cli = rex_cli_path
+  if cli && rex_linux_systemd?
+    logind_dir = File.dirname(RexHelper::REX_LINUX_LOGIND_CONF)
+    directory logind_dir do
+      owner "root"
+      group "root"
+      mode "755"
+    end
+
+    file RexHelper::REX_LINUX_LOGIND_CONF do
+      owner "root"
+      group "root"
+      mode "644"
+      content <<~CONF
+        # Managed by doms_dotfiles. Keep remote clients reachable on AC power.
+        [Login]
+        IdleAction=ignore
+        HandleLidSwitchExternalPower=ignore
+        HandleLidSwitchDocked=ignore
+      CONF
+      notifies :run, "execute[reload systemd-logind]", :immediately
+    end
+
+    execute "reload systemd-logind" do
+      action :nothing
+      command "systemctl kill --signal=SIGHUP systemd-logind"
+    end
+
+    uid = rex_user_uid(user)
+    if uid
+      user_systemd_dir = "#{node[:config_home]}/systemd/user"
+      dropin_path = "#{user_systemd_dir}/#{RexHelper::REX_LINUX_SYSTEMD_DROPIN}"
+
+      directory user_systemd_dir do
+        owner user
+        group node[:group]
+        mode "755"
+      end
+
+      directory File.dirname(dropin_path) do
+        owner user
+        group node[:group]
+        mode "755"
+      end
+
+      # On Linux `rex server install` rejects server flags; persistent flags
+      # such as built-in Tailscale belong in a systemd user drop-in.
+      file dropin_path do
+        owner user
+        group node[:group]
+        mode "644"
+        content <<~CONF
+          # Managed by doms_dotfiles.
+          [Service]
+          ExecStart=
+          ExecStart=#{cli} server run --log-format text --tailscale
+        CONF
+        notifies :run, "execute[reload rex user systemd units]", :immediately
+      end
+
+      execute "reload rex user systemd units" do
+        action :nothing
+        command run_as(user, "env XDG_RUNTIME_DIR=/run/user/#{uid} systemctl --user daemon-reload")
+      end
+
+      # Start at boot and stay up while logged out. The package's rex.socket
+      # starts the personal server on demand; lingering keeps the user manager
+      # alive across logouts and reboots.
+      execute "install rex server service" do
+        command run_as(user, "env XDG_RUNTIME_DIR=/run/user/#{uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/#{uid}/bus '#{cli}' server install")
+        not_if { rex_linux_server_installed?(user) }
+      end
+
+      execute "enable lingering for rex server" do
+        command "loginctl enable-linger '#{user}'"
+        not_if "loginctl show-user '#{user}' 2>/dev/null | grep -qx 'Linger=yes'"
+      end
+    else
+      MItamae.logger.warn "Skipping Rex server service install: could not determine uid for #{user}"
+    end
+  elsif cli.nil?
+    MItamae.logger.warn "Skipping Rex server service install: rex binary not found"
+  else
+    MItamae.logger.info "Skipping Rex server service install: systemd is unavailable"
   end
 
 when "windows"
