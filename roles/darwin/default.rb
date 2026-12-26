@@ -1,5 +1,23 @@
 execute "brew update"
-execute "brew upgrade"
+execute "brew upgrade" do
+  command <<~SHELL
+    output_file=$(mktemp)
+    if brew upgrade >"$output_file" 2>&1; then
+      cat "$output_file"
+      rm -f "$output_file"
+    else
+      cat "$output_file"
+      # Homebrew refuses to overwrite unmanaged files in its prefix (e.g. a
+      # gem-installed plugin left behind by an older ruby). Relink the
+      # offending formulae with --overwrite and retry once.
+      for formula in $(sed -n 's/^Error: Homebrew could not link \\(.*\\) into .*/\\1/p' "$output_file"); do
+        brew link --overwrite "$formula" || true
+      done
+      rm -f "$output_file"
+      brew upgrade
+    fi
+  SHELL
+end
 
 include_role "base"
 
